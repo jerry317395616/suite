@@ -33,14 +33,14 @@
   },
   {
    "default": "Spam",
-   "description": "Accepted lets the sender's mail reach the inbox (used by screening). Spam files incoming mail into the Spam (Junk) folder. Reject discards incoming mail from the sender silently.",
+   "description": "Accepted lets the sender's mail reach the inbox (used by screening). Spam blocks the sender: their incoming mail is filed into the Junk folder.",
    "fieldname": "action",
    "fieldtype": "Select",
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Action",
    "no_copy": 1,
-   "options": "Spam\nReject\nAccepted",
+   "options": "Spam\nAccepted",
    "reqd": 1,
    "search_index": 1
   },
@@ -58,6 +58,7 @@
   }
  ],
  "grid_page_length": 50,
+ "in_create": 1,
  "index_web_pages_for_search": 1,
  "links": [],
  "modified": "2026-08-31 09:39:19.658055",
@@ -92,6 +93,7 @@
    "write": 1
   }
  ],
+ "read_only": 1,
  "row_format": "Dynamic",
  "rows_threshold_for_grid_search": 20,
  "sort_field": "creation",

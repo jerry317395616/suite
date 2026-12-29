@@ -25,12 +25,10 @@ def _upper(value: Any) -> Any:
 
 
 def _blank_as_none(value: Any) -> Any:
-    # A stored event reports an unset privacy or free/busy status as "".
     return value or None
 
 
 def _rule(value: Any) -> Any:
-    # The stored event carries its rule as the JSON string the formatter emits.
     return loads_if_str(value) or None
 
 
@@ -55,6 +53,7 @@ class AbsoluteAlert(BaseModel):
 
 Alert = Annotated[OffsetAlert | AbsoluteAlert, Field(discriminator="type")]
 KNOWN_TRIGGERS = ("OffsetTrigger", "AbsoluteTrigger")
+TIME_OFF = "time-off"
 
 
 class EventFields(BaseModel):
@@ -80,6 +79,7 @@ class EventFields(BaseModel):
     participants: list[dict] | None = None
     alerts: list[Alert] | None = None
     use_default_alerts: bool = False
+    keywords: list[str] | None = None
 
     def for_service(self) -> dict:
         """The fields as jmap_events.create_events/update_events read them."""

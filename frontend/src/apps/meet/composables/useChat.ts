@@ -1,324 +1,317 @@
-import { toast } from "frappe-ui";
-import audioNotificationManager from "../utils/audioNotifications";
-import { E2EEMeeting } from "../utils/media/E2EEMeeting";
-import type { SFUClient } from "../utils/SFUClient";
-import type { ChatMessage, ChatStore } from "./useChatStore";
-import type { CurrentUser } from "./useCurrentUser";
-import { isUnknownRecord } from "../types";
+import { toast } from 'frappe-ui'
+
+import { translate as __ } from '@/platform/translation'
+
+import { isUnknownRecord, type ChatQuote } from '../types'
+import audioNotificationManager from '../utils/audioNotifications'
+import {
+  isChatReaction,
+  type ChatReactionRequest,
+  type ChatReactionsUpdated,
+} from '../utils/chatReactions'
+import type { ChatMessage, ChatStore } from './useChatStore'
+import type { CurrentUser } from './useCurrentUser'
+
+const MAX_CHAT_TEXT_BYTES = 32 * 1024
 
 interface ChatAPI {
-	setupChatEvents: (notify: (notification: ChatNotification) => void) => void;
-	onSendChat: (text: string) => void;
-	toggleRestriction: (enabled: boolean) => void;
-	pinMessage: (messageId: string, action?: "pin" | "unpin") => void;
+  setupChatEvents: (notify?: (notification: ChatNotification) => void) => () => void
+  editMessage: (messageId: string, text: string) => Promise<boolean>
+  onSendChat: (text: string, replyToId?: string) => Promise<boolean>
+  setReaction: (data: ChatReactionRequest) => Promise<void>
+  pinMessage: (messageId: string, action?: 'pin' | 'unpin') => void
 }
 
 interface ChatNotification {
-	message: string;
-	fromUser: string;
-	fromName: string;
-	type: "chat";
+  message: string
+  fromUser: string
+  fromName: string
+  type: 'chat'
 }
 
 interface IncomingChatMessage {
-	fromUser: string;
-	fromName: string;
-	message: string;
-	timestamp: string;
-	messageId?: string;
+  fromUser: string
+  fromName: string
+  message: string
+  timestamp: string
+  messageId?: string
+  edited?: boolean
+  replyTo?: ChatQuote
 }
 
 function normalizeChatMessage(value: unknown): IncomingChatMessage | null {
-	if (
-		!isUnknownRecord(value) ||
-		typeof value.fromUser !== "string" ||
-		typeof value.message !== "string"
-	) return null;
-	return {
-		fromUser: value.fromUser,
-		fromName:
-			typeof value.fromName === "string" ? value.fromName : value.fromUser,
-		message: value.message,
-		timestamp:
-			typeof value.timestamp === "string"
-				? value.timestamp
-				: new Date().toISOString(),
-		messageId:
-			typeof value.messageId === "string" ? value.messageId : undefined,
-	};
+  if (
+    !isUnknownRecord(value) ||
+    typeof value.fromUser !== 'string' ||
+    typeof value.message !== 'string'
+  )
+    return null
+  const quote = value.replyTo
+  const replyTo =
+    isUnknownRecord(quote) &&
+    typeof quote.messageId === 'string' &&
+    typeof quote.fromName === 'string' &&
+    typeof quote.message === 'string'
+      ? { messageId: quote.messageId, fromName: quote.fromName, message: quote.message }
+      : undefined
+  return {
+    replyTo,
+    edited: value.edited === true,
+    fromUser: value.fromUser,
+    fromName: typeof value.fromName === 'string' ? value.fromName : value.fromUser,
+    message: value.message,
+    timestamp: typeof value.timestamp === 'string' ? value.timestamp : new Date().toISOString(),
+    messageId: typeof value.messageId === 'string' ? value.messageId : undefined,
+  }
 }
 
-const E2EE_CHAT_PREFIX = "e2ee:";
-
-function isEncryptedChatMessage(message: string): boolean {
-	return message.startsWith(E2EE_CHAT_PREFIX);
+function normalizeReactionUpdate(value: unknown): ChatReactionsUpdated | null {
+  if (
+    !isUnknownRecord(value) ||
+    typeof value.messageId !== 'string' ||
+    !Array.isArray(value.reactions)
+  )
+    return null
+  const reactions: ChatReactionsUpdated['reactions'] = []
+  const rawReactions: unknown[] = value.reactions
+  for (const reaction of rawReactions) {
+    if (
+      !isUnknownRecord(reaction) ||
+      !isChatReaction(reaction.emoji) ||
+      !Array.isArray(reaction.userIds)
+    )
+      return null
+    const rawUserIds: unknown[] = reaction.userIds
+    const userIds = rawUserIds.filter((id): id is string => typeof id === 'string')
+    if (userIds.length) reactions.push({ emoji: reaction.emoji, userIds })
+  }
+  return { messageId: value.messageId, reactions }
 }
 
-async function encryptChatMessage(
-	key: CryptoKey,
-	text: string,
-): Promise<string> {
-	const iv = crypto.getRandomValues(new Uint8Array(12));
-	const encoded = new TextEncoder().encode(text);
-	const encrypted = await crypto.subtle.encrypt(
-		{ name: "AES-GCM", iv },
-		key,
-		encoded,
-	);
+export class ChatRefusedError extends Error {}
 
-	const combined = new Uint8Array(iv.length + encrypted.byteLength);
-	combined.set(iv);
-	combined.set(new Uint8Array(encrypted), iv.length);
-
-	const binary = Array.from(combined)
-		.map((b) => String.fromCharCode(b))
-		.join("");
-	return E2EE_CHAT_PREFIX + btoa(binary);
-}
-
-async function decryptChatMessage(
-	key: CryptoKey,
-	encryptedMessage: string,
-): Promise<string> {
-	const payload = encryptedMessage.slice(E2EE_CHAT_PREFIX.length);
-	const binary = atob(payload);
-	const combined = new Uint8Array(binary.length);
-	for (let i = 0; i < binary.length; i++) {
-		combined[i] = binary.charCodeAt(i);
-	}
-
-	const iv = combined.slice(0, 12);
-	const ciphertext = combined.slice(12);
-
-	const decrypted = await crypto.subtle.decrypt(
-		{ name: "AES-GCM", iv },
-		key,
-		ciphertext,
-	);
-	return new TextDecoder().decode(decrypted);
-}
-
-function shouldEncryptChat(): boolean {
-	return E2EEMeeting.instance.hasMeetingContext();
-}
-
-function isE2EERequired(sfuClient: SFUClient): boolean {
-	return sfuClient.isE2EERequired?.() ?? false;
+export interface ChatTransport {
+  on(event: string, listener: (value: unknown) => void): void
+  off(event: string): void
+  isConnected(): boolean
+  sendChatMessage(
+    text: string,
+    options?: { clientId?: string; replyToId?: string },
+  ): Promise<{ timestamp: string; messageId: string }>
+  editChatMessage(messageId: string, message: string): Promise<void>
+  setChatReaction(data: ChatReactionRequest): Promise<{ success: boolean }>
+  sendChatPin(messageId: string, action?: 'pin' | 'unpin'): Promise<{ success: boolean }>
 }
 
 export function useChat(deps: {
-	chatStore: ChatStore;
-	currentUser: CurrentUser;
-	sfuClient: SFUClient;
-	canPin?: () => boolean;
+  chatStore: ChatStore
+  currentUser: Pick<CurrentUser, 'currentUser'>
+  transport: ChatTransport
 }): ChatAPI {
-	const { chatStore, currentUser, sfuClient, canPin = () => false } = deps;
+  const { chatStore, currentUser, transport } = deps
 
-	async function getChatKey(): Promise<CryptoKey | null> {
-		return E2EEMeeting.instance.getE2EEChatKey();
-	}
+  function toChatMessage(data: IncomingChatMessage): ChatMessage {
+    return {
+      id: Date.now() + Math.random(),
+      edited: data.edited,
+      messageId: data.messageId,
+      user_id: data.fromUser,
+      user_name: data.fromName,
+      message: data.message,
+      replyTo: data.replyTo,
+      timestamp: data.timestamp,
+    }
+  }
 
-	async function resolvePlaintext(raw: string): Promise<string> {
-		if (isEncryptedChatMessage(raw)) {
-			const key = await getChatKey();
-			if (!key) {
-				console.warn(
-					"E2EE chat: received encrypted message but no meeting context set",
-				);
-				return "[Encrypted message]";
-			}
-			try {
-				return await decryptChatMessage(key, raw);
-			} catch (e) {
-				console.error("E2EE chat: decryption failed", e);
-				const errName = e instanceof Error ? e.name : "Error";
-				return `[Encrypted: ${errName}]`;
-			}
-		}
-		if (isE2EERequired(sfuClient)) {
-			return "[Unencrypted message blocked]";
-		}
-		return raw;
-	}
+  const setupChatEvents = (notify?: (notification: ChatNotification) => void) => {
+    const subscriptions = new Set<string>()
+    function listen(event: string, handler: (value: unknown) => void) {
+      subscriptions.add(event)
+      transport.on(event, handler)
+    }
 
-	function toChatMessage(data: IncomingChatMessage): ChatMessage {
-		return {
-			id: Date.now() + Math.random(),
-			messageId: data.messageId,
-			user_id: data.fromUser,
-			user_name: data.fromName,
-			message: data.message,
-			timestamp: data.timestamp,
-		};
-	}
+    listen('chat:snapshot', (value: unknown) => {
+      if (
+        !isUnknownRecord(value) ||
+        !Array.isArray(value.messages) ||
+        !Array.isArray(value.reactions)
+      )
+        return
+      const messages = new Map<string, IncomingChatMessage>()
+      const rawMessages: unknown[] = value.messages
+      for (const raw of rawMessages) {
+        const message = normalizeChatMessage(raw)
+        if (message?.messageId) messages.set(message.messageId, message)
+      }
+      const pinnedId = typeof value.pinnedId === 'string' ? value.pinnedId : null
+      chatStore.chatMessages = chatStore.chatMessages.filter(
+        ({ messageId }) => messageId && (messages.has(messageId) || messageId === pinnedId),
+      )
+      chatStore.reactionsByMessage = {}
+      const rawReactions: unknown[] = value.reactions
+      for (const raw of rawReactions) {
+        const update = normalizeReactionUpdate(raw)
+        if (update) chatStore.setReactions(update)
+      }
+      chatStore.expiredPinnedMessageId = value.pinnedRetained === false ? pinnedId : null
+      chatStore.hostOnlyChat = value.hostOnlyChat === true
+      chatStore.hasUnavailableEncryptedHistory = value.unavailable === true
+      for (const data of messages.values()) chatStore.addMessage(toChatMessage(data))
+    })
 
-	const setupChatEvents = (notify: (notification: ChatNotification) => void) => {
-		let pendingPinnedMessage: IncomingChatMessage | null = null;
-		let pinnedMessageUpdate = 0;
+    listen('chat:message_evicted', (value: unknown) => {
+      if (!isUnknownRecord(value) || typeof value.messageId !== 'string') return
+      chatStore.evictMessage(value.messageId)
+    })
 
-		sfuClient.on("chat:message", async (value: unknown) => {
-			const data = normalizeChatMessage(value);
-			if (!data) return;
-			if (data.fromUser === currentUser.currentUser.value?.user_id) {
-				return;
-			}
+    function addLiveMessage(message: ChatMessage, own: boolean) {
+      chatStore.addMessage(message)
+      if (!own && !chatStore.isChatOpen) {
+        chatStore.hasUnreadMessages = true
+        notify?.({
+          message: message.message,
+          fromUser: message.user_id,
+          fromName: message.user_name,
+          type: 'chat',
+        })
+        audioNotificationManager.playChatNotification()
+      }
+    }
 
-			data.message = await resolvePlaintext(data.message);
-			const message = toChatMessage(data);
+    listen('chat:edited', (value: unknown) => {
+      const data = normalizeChatMessage(value)
+      if (data?.messageId && data.edited) chatStore.addMessage(toChatMessage(data))
+    })
 
-			chatStore.addMessage(message);
+    listen('chat:message', (value: unknown) => {
+      const data = normalizeChatMessage(value)
+      if (!data) return
+      addLiveMessage(toChatMessage(data), data.fromUser === currentUser.currentUser.value?.user_id)
+    })
 
-			if (
-				!chatStore.isChatOpen &&
-				data.fromUser !== currentUser.currentUser.value?.user_id
-			) {
-				chatStore.hasUnreadMessages = true;
+    const applyPinnedMessage = (value: unknown) => {
+      if (!isUnknownRecord(value) || value.pinned == null) {
+        chatStore.setPinnedMessage(null)
+        return
+      }
+      const data = normalizeChatMessage(value.pinned)
+      if (!data) return
+      const message = toChatMessage(data)
+      if (message.messageId) chatStore.addMessage(message)
+      chatStore.setPinnedMessage(message)
+    }
 
-				notify({
-					message: data.message,
-					fromUser: data.fromUser,
-					fromName: data.fromName,
-					type: "chat",
-				});
-				audioNotificationManager.playChatNotification();
-			}
-		});
+    listen('chat:pin_updated', applyPinnedMessage)
+    listen('existing_pinned_message', applyPinnedMessage)
+    listen('chat:reactions_updated', (value: unknown) => {
+      const update = normalizeReactionUpdate(value)
+      if (update) chatStore.setReactions(update)
+    })
 
-		const applyPinnedMessage = async (value: unknown) => {
-			const update = ++pinnedMessageUpdate;
-			if (!isUnknownRecord(value) || value.pinned == null) {
-				pendingPinnedMessage = null;
-				chatStore.setPinnedMessage(null);
-				return;
-			}
-			const data = normalizeChatMessage(value.pinned);
-			if (!data) return;
-			pendingPinnedMessage = data;
-			if (isEncryptedChatMessage(data.message) && !(await getChatKey())) return;
-			const plaintext = await resolvePlaintext(data.message);
-			if (
-				isEncryptedChatMessage(data.message) &&
-				plaintext.startsWith("[Encrypted")
-			) {
-				return;
-			}
-			if (update !== pinnedMessageUpdate) return;
-			data.message = plaintext;
-			const message = toChatMessage(data);
-			if (
-				message.messageId &&
-				!chatStore.chatMessages.some(
-					(existing) => existing.messageId === message.messageId,
-				)
-			) {
-				chatStore.addMessage(message);
-			}
-			chatStore.setPinnedMessage(message);
-			pendingPinnedMessage = null;
-		};
+    listen('chat:restriction_updated', (value: unknown) => {
+      if (isUnknownRecord(value) && typeof value.enabled === 'boolean') {
+        chatStore.hostOnlyChat = value.enabled
+      }
+    })
 
-		sfuClient.on("chat:pin_updated", applyPinnedMessage);
-		sfuClient.on("existing_pinned_message", applyPinnedMessage);
-		document.addEventListener("meet:e2ee-context-ready", () => {
-			if (pendingPinnedMessage) {
-				void applyPinnedMessage({ pinned: pendingPinnedMessage });
-			}
-			if (canPin() && chatStore.pinnedMessage?.messageId) {
-				void pinMessage(chatStore.pinnedMessage.messageId);
-			}
-		});
-		sfuClient.on("chat:restriction_updated", (value: unknown) => {
-			if (isUnknownRecord(value) && typeof value.enabled === "boolean") {
-				chatStore.hostOnlyChat = value.enabled;
-			}
-		});
+    listen('chat:refused', (value: unknown) => {
+      if (isUnknownRecord(value) && value.code === 'HOST_ONLY_CHAT') {
+        toast.error(
+          __('Could not send the message. The host restricted chat to hosts and co-hosts.'),
+        )
+        chatStore.hostOnlyChat = true
+      }
+    })
+    return () => {
+      for (const event of subscriptions) transport.off(event)
+    }
+  }
 
-		sfuClient.on("sfu_error", (value: unknown) => {
-			if (isUnknownRecord(value) && value.code === "HOST_ONLY_CHAT") {
-				toast.error("The host has restricted chat to hosts and co-hosts only.");
-				chatStore.hostOnlyChat = true;
-			}
-		});
-	};
+  const onSendChat = async (text: string, replyToId?: string, editId?: string) => {
+    if (new TextEncoder().encode(text).length > MAX_CHAT_TEXT_BYTES) {
+      toast.error(__('This message is too long. Shorten it and try again.'))
+      return false
+    }
+    const original =
+      replyToId &&
+      (chatStore.chatMessages.find((message) => message.messageId === replyToId) ??
+        (chatStore.pinnedMessage?.messageId === replyToId ? chatStore.pinnedMessage : undefined))
+    const replyTo =
+      original && original.messageId
+        ? { messageId: original.messageId, fromName: original.user_name, message: original.message }
+        : undefined
 
-	const toggleRestriction = (enabled: boolean) => {
-		if (sfuClient.isConnected()) {
-			sfuClient.sendEvent("chat:toggle_restriction", { enabled });
-		}
-	};
+    try {
+      if (editId) {
+        await transport.editChatMessage(editId, text)
+        return true
+      }
 
-	const onSendChat = async (text: string) => {
-		try {
-			let messageToSend = text;
-			if (sfuClient.isConnected()) {
-				if (isE2EERequired(sfuClient) || shouldEncryptChat()) {
-					const key = await getChatKey();
-					if (!key) {
-						toast.error(
-							"Encrypted chat is not ready yet. Wait for encryption to finish, then try again.",
-						);
-						return;
-					}
-					messageToSend = await encryptChatMessage(key, text);
-				}
-			}
+      const { timestamp, messageId } = await transport.sendChatMessage(text, {
+        clientId: currentUser.currentUser.value?.user_id,
+        replyToId,
+      })
 
-			let timestamp = new Date().toISOString();
-			let messageId: string | undefined;
-			if (sfuClient.isConnected()) {
-				const response = await sfuClient.sendChatMessage(messageToSend, {
-					clientId: currentUser.currentUser.value?.user_id,
-				});
-				timestamp = response.timestamp;
-				messageId = response.messageId;
-			}
+      const message: ChatMessage = {
+        id: Date.now() + Math.random(),
+        messageId,
+        user_id: currentUser.currentUser.value?.user_id ?? '',
+        user_name:
+          currentUser.currentUser.value?.full_name ||
+          currentUser.currentUser.value?.name ||
+          currentUser.currentUser.value?.user_id ||
+          '',
+        message: text,
+        replyTo,
+        timestamp,
+      }
+      chatStore.addMessage(message)
+      return true
+    } catch (error) {
+      console.error('Failed to send chat message:', error)
+      toast.error(
+        editId
+          ? __('Could not edit the message')
+          : replyToId && error instanceof ChatRefusedError
+            ? error.message
+            : __('Could not send the message'),
+      )
+      return false
+    }
+  }
 
-			const message: ChatMessage = {
-				id: Date.now() + Math.random(),
-				messageId,
-				user_id: currentUser.currentUser.value?.user_id as string,
-				user_name:
-					(currentUser.currentUser.value?.full_name as string) ||
-					(currentUser.currentUser.value?.name as string) ||
-					(currentUser.currentUser.value?.user_id as string),
-				message: text,
-				timestamp,
-			};
-			chatStore.addMessage(message);
-		} catch (error) {
-			console.error("Failed to send chat message:", error);
-			toast.error("Failed to send message");
-		}
-	};
+  const pendingReactions = new Set<string>()
+  const setReaction = async (data: ChatReactionRequest) => {
+    const key = `${data.messageId}:${data.emoji}`
+    if (pendingReactions.has(key)) return
+    pendingReactions.add(key)
+    try {
+      await transport.setChatReaction(data)
+    } catch (error) {
+      toast.error(
+        error instanceof ChatRefusedError
+          ? error.message
+          : __('Failed to update reaction. Try again.'),
+      )
+    } finally {
+      pendingReactions.delete(key)
+    }
+  }
 
-	const pinMessage = async (
-		messageId: string,
-		action: "pin" | "unpin" = "pin",
-	) => {
-		try {
-			if (sfuClient.isConnected()) {
-				let encryptedMessage: string | undefined;
-				if (action === "pin" && shouldEncryptChat()) {
-					const message = chatStore.chatMessages.find(
-						(item) => item.messageId === messageId,
-					);
-					const key = await getChatKey();
-					if (message && key && !isEncryptedChatMessage(message.message)) {
-						encryptedMessage = await encryptChatMessage(key, message.message);
-					}
-				}
-				await sfuClient.sendChatPin(messageId, action, encryptedMessage);
-			}
-		} catch (error) {
-			console.error("Failed to pin chat message:", error);
-			toast.error("Failed to pin message");
-		}
-	};
+  const pinMessage = async (messageId: string, action: 'pin' | 'unpin' = 'pin') => {
+    try {
+      if (transport.isConnected()) await transport.sendChatPin(messageId, action)
+    } catch (error) {
+      console.error('Failed to pin chat message:', error)
+      toast.error(__('Could not pin the message'))
+    }
+  }
 
-	return {
-		setupChatEvents,
-		toggleRestriction,
-		onSendChat,
-		pinMessage,
-	};
+  return {
+    setupChatEvents,
+    onSendChat,
+    editMessage: (id, text) => onSendChat(text, undefined, id),
+    setReaction,
+    pinMessage,
+  }
 }

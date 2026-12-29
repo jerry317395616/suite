@@ -34,7 +34,26 @@ def provision_host() -> dict[str, str]:
     return {"email": E2E_HOST_EMAIL, "password": E2E_HOST_PASSWORD}
 
 
-@whitelist_for_tests()
+@whitelist_for_tests(methods=["POST"])
 def clear_rate_limits() -> None:
     """Clear Meet API rate-limit buckets shared by E2E browser contexts."""
-    frappe.cache.delete_keys("rl:suite.meet.api.meeting.*")
+    frappe.cache.delete_keys("rl:suite.meet.api.*")
+
+
+def configure_flock_backend(flock_url: str, flock_project: str, flock_secret: str) -> None:
+    if not frappe.conf.get("allow_tests"):
+        frappe.throw("configure_flock_backend requires allow_tests", frappe.PermissionError)
+    from suite.meet import flock
+    from suite.suite_core.utils import get_suite_cloud_config
+
+    source = flock._get_source(*get_suite_cloud_config(("suite_cloud_url", "suite_cloud_tenant")))
+    flock._save(
+        {
+            "flock_url": flock_url.strip().rstrip("/"),
+            "flock_project": flock_project,
+            "flock_secret": flock_secret,
+            "flock_connection_source": source,
+        }
+    )
+    flock._register_webhook(flock.get_client().connection)
+    frappe.db.commit()

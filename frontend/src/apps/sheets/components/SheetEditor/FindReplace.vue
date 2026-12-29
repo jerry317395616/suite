@@ -1,56 +1,91 @@
 <template>
-  <div class="fr-panel" ref="panelRef">
+  <FloatingPanel ref="panelRef" class="fr-panel">
     <div class="fr-header">
-      <span class="fr-title">Find &amp; Replace</span>
-      <Button variant="ghost" size="sm" icon="lucide-x" @click="emit('close')" />
+      <span class="fr-title">{{ canReplace ? __('Find & Replace') : __('Find') }}</span>
+      <Button
+        variant="ghost"
+        size="sm"
+        icon="lucide-x"
+        :aria-label="canReplace ? __('Close find and replace') : __('Close find')"
+        @click="emit('close')"
+      />
     </div>
     <FormControl
+      v-model="findQuery"
       type="text"
       size="sm"
-      v-model="findQuery"
-      placeholder="Find"
+      :placeholder="__('Find')"
       autocomplete="off"
       @keydown.enter="findNext"
       @keydown.escape="emit('close')"
     />
     <FormControl
+      v-if="canReplace"
+      v-model="replaceQuery"
       type="text"
       size="sm"
-      v-model="replaceQuery"
-      placeholder="Replace with"
+      :placeholder="__('Replace with')"
       autocomplete="off"
     />
     <div class="fr-actions">
-      <Button class="fr-grow" variant="solid"   size="sm" label="Find next" @click="findNext" />
-      <Button class="fr-grow" variant="outline" size="sm" label="Replace"   @click="replaceCurrent" />
-      <Button class="fr-grow" variant="outline" size="sm" label="All"       @click="replaceAll" />
+      <Button
+        class="fr-grow"
+        variant="solid"
+        size="sm"
+        :label="__('Find next')"
+        @click="findNext"
+      />
+      <Button
+        v-if="canReplace"
+        class="fr-grow"
+        variant="outline"
+        size="sm"
+        :label="__('Replace')"
+        @click="replaceCurrent"
+      />
+      <Button
+        v-if="canReplace"
+        class="fr-grow"
+        variant="outline"
+        size="sm"
+        :label="__('Replace all')"
+        @click="replaceAll"
+      />
     </div>
     <div v-if="status" class="fr-status">{{ status }}</div>
-  </div>
+  </FloatingPanel>
 </template>
 
 <script setup>
-import { ref, watch, onMounted, nextTick } from 'vue'
 import { Button, FormControl } from 'frappe-ui'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+
+import { translate as __ } from '@/platform/translation'
+
+import { cellId } from '../../utils/cells'
+import FloatingPanel from './FloatingPanel.vue'
 
 const props = defineProps({
-  sheet: { type: Object, required: true },
-  grid:  { type: Object, required: true },
-  // (id) => boolean — true when a cell is protected and must not be rewritten.
+  sheet: { type: String, required: true },
+  find: { type: Function, required: true },
+  read: { type: Function, required: true },
+  write: { type: Function, required: true },
   isProtected: { type: Function, default: null },
+  canReplace: { type: Boolean, default: true },
+  refused: { type: Object, default: null },
 })
 const emit = defineEmits(['close', 'navigateTo'])
 
-const findQuery    = ref('')
+const findQuery = ref('')
 const replaceQuery = ref('')
-const matches      = ref([])
-const matchIndex   = ref(-1)
-const status       = ref('')
-const panelRef     = ref(null)
+const matches = ref([])
+const matchIndex = ref(-1)
+const status = ref('')
+const panelRef = ref(null)
 
 function focusInput() {
   const doFocus = () => {
-    const input = panelRef.value?.querySelector('input')
+    const input = panelRef.value?.$el?.querySelector('input')
     if (input && typeof input.focus === 'function') {
       input.focus()
       if (typeof input.select === 'function') {
@@ -71,64 +106,153 @@ defineExpose({
   focusInput,
 })
 
-function _buildMatches() {
-  const q = findQuery.value.toLowerCase()
-  if (!q) { matches.value = []; matchIndex.value = -1; status.value = ''; return }
-  const data = props.sheet.getRawData()
-  const found = []
-  for (const [id, val] of Object.entries(data)) {
-    if (String(val).toLowerCase().includes(q)) found.push(id)
-  }
-  matches.value  = found
+let _search = 0
+onBeforeUnmount(() => _search++)
+
+let _lastReplace = null
+const NOT_SAVED = () => __("The replacements weren't saved")
+
+watch(
+  () => props.refused,
+  (refused) => {
+    const replaced = _lastReplace
+    if (!refused || !replaced) return
+    const isHit = refused.cells.some(
+      ({ sheet, row, col }) => sheet === replaced.sheet && replaced.ids.has(cellId(row, col)),
+    )
+    if (!isHit) return
+    replaced.isRefused = true
+    if (replaced.shown !== null && status.value === replaced.shown) status.value = NOT_SAVED()
+  },
+)
+
+async function _buildMatches() {
+  const q = findQuery.value
+  const sheet = props.sheet
+  const mine = ++_search
+  const found = q ? await props.find(q, sheet) : []
+  if (mine !== _search) return false
+  matches.value = found
   matchIndex.value = found.length ? 0 : -1
-  status.value = found.length ? `1 of ${found.length}` : 'No matches'
+  status.value = !q ? '' : found.length ? `1 of ${found.length}` : 'No matches'
+  return true
 }
 
-watch(findQuery, () => {
-  _buildMatches()
-  if (matches.value.length) emit('navigateTo', matches.value[0])
-})
+watch(
+  [findQuery, () => props.sheet],
+  async () => {
+    matches.value = []
+    matchIndex.value = -1
+    status.value = ''
+    if ((await _buildMatches()) && matches.value.length) emit('navigateTo', matches.value[0].id)
+  },
+  { flush: 'sync' },
+)
 
-function findNext() {
-  if (!matches.value.length) { _buildMatches(); if (!matches.value.length) return }
+async function findNext() {
+  if (!matches.value.length) {
+    if (!(await _buildMatches())) return
+    if (!matches.value.length) return
+  }
   matchIndex.value = (matchIndex.value + 1) % matches.value.length
   status.value = `${matchIndex.value + 1} of ${matches.value.length}`
-  emit('navigateTo', matches.value[matchIndex.value])
+  emit('navigateTo', matches.value[matchIndex.value].id)
 }
 
-function replaceCurrent() {
-  if (matchIndex.value < 0 || !matches.value.length) return
-  const id  = matches.value[matchIndex.value]
-  if (props.isProtected?.(id)) { status.value = 'Cell is protected'; return }
-  const cur = String(props.sheet.getCell(id))
-  const q   = findQuery.value
-  props.sheet.setCell(id, cur.replace(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), replaceQuery.value))
-  _buildMatches()
+function _replaced(input) {
+  const pattern = new RegExp(findQuery.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
+  return input.replace(pattern, () => replaceQuery.value)
 }
 
-function replaceAll() {
+async function replaceCurrent() {
+  const m = matches.value[matchIndex.value]
+  if (!m) return
+  const sheet = props.sheet
+  const mine = _search
+  const inputs = await props.read([m.id], sheet)
+  if (mine !== _search || sheet !== props.sheet) return
+  const input = inputs[m.id] ?? ''
+  if (!input.toLowerCase().includes(findQuery.value.toLowerCase())) {
+    await _buildMatches()
+    return
+  }
+  if (props.isProtected?.(m.id)) {
+    status.value = 'Cell is protected'
+    return
+  }
+  await props.write({ [m.id]: input }, { [m.id]: _replaced(input) }, sheet)
+  await _buildMatches()
+}
+
+async function replaceAll() {
   const q = findQuery.value
   if (!q) return
-  _buildMatches()
-  let count = 0, skipped = 0
-  for (const id of matches.value) {
-    if (props.isProtected?.(id)) { skipped++; continue }   // leave protected cells untouched
-    const cur = String(props.sheet.getCell(id))
-    props.sheet.setCell(id, cur.replace(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), replaceQuery.value))
-    count++
+  const sheet = props.sheet
+  const mine = ++_search
+  const found = await props.find(q, sheet, { all: true })
+  if (mine !== _search) return
+  const inputs = await props.read(
+    found.map((m) => m.id),
+    sheet,
+  )
+  if (mine !== _search || sheet !== props.sheet) return
+  const before = {}
+  const after = {}
+  let skipped = 0
+  for (const m of found) {
+    const input = inputs[m.id] ?? ''
+    if (!input.toLowerCase().includes(findQuery.value.toLowerCase())) continue
+    if (props.isProtected?.(m.id)) {
+      skipped++
+      continue
+    }
+    before[m.id] = input
+    after[m.id] = _replaced(input)
+  }
+  const count = Object.keys(after).length
+  const replaced = { sheet, ids: new Set(Object.keys(after)), isRefused: false, shown: null }
+  _lastReplace = count ? replaced : null
+  if (count) await props.write(before, after, sheet)
+  if (!(await _buildMatches())) return
+  if (replaced.isRefused) {
+    status.value = NOT_SAVED()
+    return
   }
   status.value = skipped
     ? `Replaced ${count} cell(s), skipped ${skipped} protected`
     : `Replaced ${count} cell(s)`
-  _buildMatches()
+  replaced.shown = status.value
 }
 </script>
 
 <style scoped>
-.fr-panel   { position:fixed; top:60px; right:16px; z-index:200; background:var(--surface-elevation-2); border:1px solid var(--outline-elevation-2); border-radius:10px; box-shadow:0 0 1px rgba(0,0,0,.35), 0 6px 8px -4px rgba(0,0,0,.1); padding:12px; width:280px; display:flex; flex-direction:column; gap:8px; }
-.fr-header  { display:flex; justify-content:space-between; align-items:center; }
-.fr-title   { font-size:13px; font-weight:600; letter-spacing:.02em; color:var(--ink-gray-9); }
-.fr-actions { display:flex; gap:4px; padding-top:2px; }
-.fr-grow    { flex:1; }
-.fr-status  { font-size:11px; letter-spacing:.02em; color:var(--ink-gray-5); text-align:center; padding-top:2px; }
+.fr-panel {
+  @apply right-4 p-3 gap-2 top-15 w-70;
+  display: flex;
+  flex-direction: column;
+}
+.fr-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.fr-title {
+  @apply text-sm;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-gray-9);
+}
+.fr-actions {
+  @apply gap-1 pt-0.5;
+  display: flex;
+}
+.fr-grow {
+  flex: 1;
+}
+.fr-status {
+  @apply text-2xs pt-0.5;
+  letter-spacing: 0.02em;
+  color: var(--ink-gray-5);
+  text-align: center;
+}
 </style>

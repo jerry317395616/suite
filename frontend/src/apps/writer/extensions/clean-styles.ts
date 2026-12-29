@@ -1,26 +1,21 @@
 import { Extension } from '@tiptap/core'
 
+declare module '@tiptap/core' {
+  interface Commands<ReturnType> {
+    cleanStyles: {
+      cleanStyles: () => ReturnType
+    }
+  }
+}
+
 type StyleValidator = (value: string) => boolean
 type StyleNormalizer = (value: string) => string | null
 
 interface CleanStylesOptions {
-  /**
-   * Validators per CSS property.
-   * Return false → property is removed.
-   */
   validators?: Record<string, StyleValidator>
 
-  /**
-   * Normalizers per CSS property.
-   * Return null → property is removed.
-   * Return string → replaced value.
-   */
   normalizers?: Record<string, StyleNormalizer>
 
-  /**
-   * Called for every property before validators.
-   * Return false → property is removed.
-   */
   allowProperty?: (property: string, value: string) => boolean
 }
 

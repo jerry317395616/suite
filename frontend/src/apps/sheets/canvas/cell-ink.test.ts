@@ -1,24 +1,20 @@
-// Regression harness for "conditional formatting in dark mode".
-//
-// A colour-scale rule interpolates literal hex stops, so its fills stay pale
-// whichever theme is on. The cell ink resolves `--ink-gray-9`, which dark mode
-// turns near-white. The two together painted white numbers on a white cell.
-//
-// Dark mode here is the real thing: the tokens the canvas reads are set on
-// <html> to their dark-theme values, exactly as frappe-ui does at runtime.
-import { describe, it, expect, beforeEach } from 'vitest'
-import { createMockCtx, createMockGeo } from './painters/test-utils.js'
+import { fromPartial } from '@total-typescript/shoehorn'
+import { beforeEach, describe, expect, it } from 'vitest'
+
 import { createCellPainter } from './painters/cell-painter.js'
+import { createMockCtx, createMockGeo } from './painters/test-utils.js'
+import type { CellFormat, CondFormat } from './types.js'
 
 const DARK_TOKENS = {
-  '--ink-gray-9': '#f5f5f5', // near-white: dark mode's default cell ink
+  '--ink-gray-8': '#b5b5b5',
+  '--ink-gray-9': '#f5f5f5',
   '--surface-base': '#1f1f1f',
 }
 const LIGHT_TOKENS = {
+  '--ink-gray-8': '#404040',
   '--ink-gray-9': '#171717',
   '--surface-base': '#ffffff',
 }
-// Theme-independent inks the painter picks from when a cell carries a fill.
 const INK_ON_LIGHT = '#101010'
 const INK_ON_DARK = '#fafafa'
 
@@ -30,18 +26,28 @@ function setTheme(tokens: Record<string, string>) {
   root.style.setProperty('--gray-50', INK_ON_DARK)
 }
 
-// Paints one cell and reports the fill style in force when its text was drawn.
-function inkPaintedFor({ value = '42', fmt = {}, condFmt = null as null | object }) {
+function inkPaintedFor({
+  value = '42',
+  fmt = fromPartial<CellFormat>({}),
+  condFmt = fromPartial<null | CondFormat>(null),
+}) {
   const ctx = createMockCtx()
   const painted: string[] = []
-  ctx.fillText = (text: string) => { painted.push(String(ctx.fillStyle)) }
+  ctx.fillText = (text: string) => {
+    painted.push(String(ctx.fillStyle))
+  }
   const painter = createCellPainter(ctx, createMockGeo())
   painter.drawRegionCells(
-    0, 0, 0, 0,
-    () => value,               // getVal
-    () => fmt,                 // getFormat
-    null, null, null, null,    // merge, slave, comment, validation
-    () => condFmt,             // getCondFormat
+    0,
+    0,
+    0,
+    0,
+    () => value,
+    {
+      getStyle: () => fmt,
+      getCondFormat: () => condFmt,
+    },
+    null,
   )
   expect(painted).toHaveLength(1)
   return painted[0]
@@ -81,20 +87,77 @@ describe('cell text stays readable on a fill', () => {
 
   it('keeps the themed ink on an unfilled cell', () => {
     setTheme(DARK_TOKENS)
-    expect(inkPaintedFor({})).toBe(DARK_TOKENS['--ink-gray-9'])
+    expect(inkPaintedFor({})).toBe(DARK_TOKENS['--ink-gray-8'])
     setTheme(LIGHT_TOKENS)
-    expect(inkPaintedFor({})).toBe(LIGHT_TOKENS['--ink-gray-9'])
+    expect(inkPaintedFor({})).toBe(LIGHT_TOKENS['--ink-gray-8'])
   })
 
   it('keeps the themed ink when a rule sets no fill at all', () => {
     setTheme(DARK_TOKENS)
     const condFmt = { icon: { shape: 'arrow-up', color: '#16a34a' } }
-    expect(inkPaintedFor({ condFmt })).toBe(DARK_TOKENS['--ink-gray-9'])
+    expect(inkPaintedFor({ condFmt })).toBe(DARK_TOKENS['--ink-gray-8'])
   })
 
   it('never overrides a text colour the user chose', () => {
     setTheme(DARK_TOKENS)
     const fmt = { color: '#d946ef' }
     expect(inkPaintedFor({ fmt, condFmt: { backgroundColor: '#ffffff' } })).toBe('#d946ef')
+  })
+})
+
+function overflowDraws(fmt: CellFormat, col = 0) {
+  const ctx = createMockCtx()
+  ctx.measureText = () => ({ width: 400 })
+  let clipX: [number, number] = [-Infinity, Infinity]
+  const saved: [number, number][] = []
+  ctx.save = () => saved.push(clipX)
+  ctx.restore = () => (clipX = saved.pop() ?? [-Infinity, Infinity])
+  let pending: [number, number] | null = null
+  ctx.rect = (x: number, _y: number, w: number) => (pending = [x, x + w])
+  ctx.clip = () => {
+    if (pending) clipX = [Math.max(clipX[0], pending[0]), Math.min(clipX[1], pending[1])]
+  }
+  const draws: { ink: string; x0: number; x1: number }[] = []
+  ctx.fillText = () => draws.push({ ink: String(ctx.fillStyle), x0: clipX[0], x1: clipX[1] })
+  const painter = createCellPainter(ctx, createMockGeo())
+  painter.drawRegionCells(
+    0,
+    0,
+    0,
+    5,
+    (id) => (id === `${String.fromCharCode(65 + col)}1` ? 'a long line of text' : ''),
+    { getStyle: (id) => (id === `${String.fromCharCode(65 + col)}1` ? fmt : {}) },
+    null,
+  )
+  return draws
+}
+
+describe('overflow text from a filled cell', () => {
+  beforeEach(() => setTheme(LIGHT_TOKENS))
+
+  it('keeps the fill ink inside the cell and the normal ink over empty neighbours', () => {
+    const draws = overflowDraws({ backgroundColor: '#262626' })
+    expect(draws).toHaveLength(2)
+    const inside = draws.find((d) => d.ink === INK_ON_DARK)
+    const spill = draws.find((d) => d.ink === LIGHT_TOKENS['--ink-gray-8'])
+    expect(inside?.x1).toBeLessThanOrEqual(150)
+    expect(spill?.x0).toBeGreaterThanOrEqual(150)
+  })
+
+  it('splits leftwards too for right-aligned text', () => {
+    const draws = overflowDraws({ backgroundColor: '#262626', align: 'right' }, 4)
+    const inside = draws.find((d) => d.ink === INK_ON_DARK)
+    const spill = draws.find((d) => d.ink === LIGHT_TOKENS['--ink-gray-8'])
+    expect(inside?.x0).toBeGreaterThanOrEqual(450)
+    expect(spill?.x1).toBeLessThanOrEqual(450)
+  })
+
+  it('draws once for an unfilled cell', () => {
+    expect(overflowDraws({ bold: true })).toHaveLength(1)
+  })
+
+  it('draws once in a text colour the user chose', () => {
+    const draws = overflowDraws({ backgroundColor: '#262626', color: '#d946ef' })
+    expect(draws).toEqual([expect.objectContaining({ ink: '#d946ef' })])
   })
 })

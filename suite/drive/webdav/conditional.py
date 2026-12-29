@@ -33,7 +33,7 @@ def evaluate_preconditions(request: Request, row: frappe._dict | None) -> None:
             raise PreconditionFailed("If-None-Match matched.")
 
     if_unmodified = request.headers.get("If-Unmodified-Since")
-    if if_unmodified is not None and row is not None:
+    if if_match is None and if_unmodified is not None and row is not None:
         since = parse_date(if_unmodified)
         if since is not None and modified_utc(row).replace(microsecond=0) > since:
             raise PreconditionFailed("Resource was modified.")
@@ -53,7 +53,6 @@ def is_not_modified(request: Request, row: frappe._dict) -> bool:
 
 
 def _strong_etags(header: str) -> set[str]:
-    # weak validators never satisfy state-changing comparison (RFC 7232 §2.3.2)
     return {tag for tag in _split(header) if not tag.startswith("W/")}
 
 

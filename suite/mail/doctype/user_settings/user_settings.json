@@ -24,11 +24,17 @@
   "ui_tab",
   "appearance_section",
   "mail_list_section",
-  "group_messages_by",
+  "group_by_date",
   "column_break_cxak",
   "show_reading_pane",
   "compose_section",
-  "undo_send_period"
+  "undo_send_period",
+  "split_inbox",
+  "inbox_tabs",
+  "all_mail_tab",
+  "notifications_section",
+  "notify_categories",
+  "notify_unknown_senders"
  ],
  "fields": [
   {
@@ -58,7 +64,7 @@
    "label": "Server URL",
    "length": 255,
    "no_copy": 1,
-   "placeholder": "https://mail.c1.frappemail.com/",
+   "placeholder": "https://mail.bom.frappemail.com/",
    "read_only": 1
   },
   {
@@ -175,12 +181,11 @@
    "label": "Mail List"
   },
   {
-   "default": "None",
-   "description": "Group email messages in the list by time period (e.g., day or month).",
-   "fieldname": "group_messages_by",
-   "fieldtype": "Select",
-   "label": "Group Messages By",
-   "options": "None\nDay\nMonth"
+   "default": "0",
+   "description": "Section the message list by date: by day this week, by week for the three before, then by month.",
+   "fieldname": "group_by_date",
+   "fieldtype": "Check",
+   "label": "Group by Date"
   },
   {
    "fieldname": "column_break_cxak",
@@ -207,9 +212,49 @@
    "label": "Undo Send Period",
    "options": "5\n10\n20\n30",
    "reqd": 1
+  },
+  {
+   "default": "1",
+   "description": "Whether the Inbox is split into tabs by category. Off, it is one list, and the choice of tabs is kept for when it is on again.",
+   "fieldname": "split_inbox",
+   "fieldtype": "Check",
+   "label": "Split Inbox into Categories"
+  },
+  {
+   "description": "The categories the Inbox is split into, in the order of their tabs. Unset for every category.",
+   "fieldname": "inbox_tabs",
+   "fieldtype": "JSON",
+   "label": "Inbox Tabs"
+  },
+  {
+   "default": "1",
+   "description": "Whether a split Inbox ends with an All Mail tab, every category in one list.",
+   "fieldname": "all_mail_tab",
+   "fieldtype": "Check",
+   "label": "All Mail Tab"
+  },
+  {
+   "depends_on": "eval: doc.username",
+   "fieldname": "notifications_section",
+   "fieldtype": "Section Break",
+   "label": "Notifications"
+  },
+  {
+   "description": "The categories besides Primary whose new Inbox mail sends a push notification. Primary always does, and so does all Inbox mail while it is not split into categories. Unset for none.",
+   "fieldname": "notify_categories",
+   "fieldtype": "JSON",
+   "label": "Notify Categories"
+  },
+  {
+   "default": "0",
+   "description": "Send push notifications for mail from senders nobody has accepted or blocked yet.",
+   "fieldname": "notify_unknown_senders",
+   "fieldtype": "Check",
+   "label": "Notify Unknown Senders"
   }
  ],
  "grid_page_length": 50,
+ "in_create": 1,
  "index_web_pages_for_search": 1,
  "links": [
   {
@@ -218,7 +263,7 @@
    "link_fieldname": "user_settings"
   }
  ],
- "modified": "2026-09-17 12:30:00.000000",
+ "modified": "2026-11-30 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Mail",
  "name": "User Settings",
@@ -237,20 +282,19 @@
    "write": 1
   },
   {
-   "delete": 1,
    "read": 1,
    "role": "Suite Admin",
    "write": 1
   },
   {
    "create": 1,
-   "delete": 1,
    "if_owner": 1,
    "read": 1,
    "role": "Suite User",
    "write": 1
   }
  ],
+ "read_only": 1,
  "row_format": "Dynamic",
  "rows_threshold_for_grid_search": 20,
  "sort_field": "creation",

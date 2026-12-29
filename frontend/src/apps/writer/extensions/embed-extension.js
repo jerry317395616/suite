@@ -1,13 +1,13 @@
-import { Node } from '@tiptap/core'
 import { Plugin } from '@tiptap/pm/state'
-import DocumentList from '../components/DocumentList.vue'
-import tippy from 'tippy.js'
-
-import { watch, ref, computed } from 'vue'
 import { VueRenderer } from '@tiptap/vue-3'
+import tippy from 'tippy.js'
+import { computed, ref, watch } from 'vue'
 
-const EmbedExtension = Node.create({
-  name: 'embed',
+import { EmbedNode } from '@/apps/writer/schema'
+
+import DocumentList from '../components/DocumentList.vue'
+
+const EmbedExtension = EmbedNode.extend({
   addCommands() {
     return {
       embedDocument:
@@ -77,12 +77,7 @@ const EmbedExtension = Node.create({
 export default EmbedExtension
 let popup, component, triggerPosition
 const search = ref(null)
-const items = computed(() =>
-  // getDocuments.data
-  //   .sort((a, b) => (a.modified > b.modified ? -1 : 1))
-  //   .filter((k) => k.name !== router.currentRoute.value.params.entityName)
-  [],
-)
+const items = computed(() => [])
 async function openEmbedSuggestion(view, from, editor) {
   component = new VueRenderer(DocumentList, {
     editor,
@@ -95,7 +90,6 @@ async function openEmbedSuggestion(view, from, editor) {
     },
   })
 
-  // Create the tippy popup
   popup = tippy('body', {
     getReferenceClientRect: () => {
       const coords = view.coordsAtPos(from)
@@ -117,7 +111,6 @@ async function openEmbedSuggestion(view, from, editor) {
   search.value = ''
 }
 
-// Cleanup function
 function closePopup() {
   popup[0].destroy()
   component.destroy()
@@ -132,20 +125,6 @@ watch(
       component.updateProps({
         loading: true,
       })
-    // getDocuments.fetch(
-    //   {
-    //     only_parent: 0,
-    //     search: val,
-    //   },
-    //   {
-    //     onSuccess: () =>
-    //       component &&
-    //       component.updateProps({
-    //         items: items.value,
-    //         loading: false,
-    //       }),
-    //   },
-    // )
   },
   { immediate: true },
 )

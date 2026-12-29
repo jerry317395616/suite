@@ -1,6 +1,6 @@
 {
  "actions": [],
- "allow_rename": 1,
+ "allow_rename": 0,
  "autoname": "field:user",
  "creation": "2025-04-24 17:38:30.853130",
  "doctype": "DocType",
@@ -8,9 +8,6 @@
  "field_order": [
   "account_section",
   "user",
-  "account_column_break",
-  "user_folder",
-  "quota",
   "preferences_section",
   "webdav_enabled",
   "writer_section",
@@ -18,7 +15,7 @@
  ],
  "fields": [
   {
-   "description": "Who these settings belong to, plus the admin-managed storage details.",
+   "description": "Who these settings belong to.",
    "fieldname": "account_section",
    "fieldtype": "Section Break",
    "label": "Account"
@@ -30,25 +27,6 @@
    "label": "User",
    "options": "User",
    "unique": 1
-  },
-  {
-   "fieldname": "account_column_break",
-   "fieldtype": "Column Break"
-  },
-  {
-   "description": "File entity backing this user's Home folder; created automatically on first use. Only admins may change it.",
-   "fieldname": "user_folder",
-   "fieldtype": "Link",
-   "label": "User Folder",
-   "options": "File",
-   "read_only": 1
-  },
-  {
-   "default": "0",
-   "description": "Storage quota override for this user (in megabytes). 0 falls back to the site default. Only admins may change it.",
-   "fieldname": "quota",
-   "fieldtype": "Int",
-   "label": "Quota"
   },
   {
    "description": "External access to this user's Drive files.",
@@ -78,9 +56,10 @@
   }
  ],
  "grid_page_length": 50,
+ "in_create": 1,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-08-31 09:41:00.812051",
+ "modified": "2026-12-20 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Drive",
  "name": "Drive Settings",
@@ -109,8 +88,15 @@
    "role": "Suite User",
    "share": 1,
    "write": 1
+  },
+  {
+   "create": 1,
+   "read": 1,
+   "role": "Suite Guest",
+   "write": 1
   }
  ],
+ "read_only": 1,
  "row_format": "Dynamic",
  "sort_field": "creation",
  "sort_order": "DESC",

@@ -10,7 +10,7 @@ from frappe.model.document import Document
 from frappe.utils import cint
 
 from suite.mail.doctype.address_book.address_book import validate_address_book_name_format
-from suite.mail.doctype.user_account.user_account import get_user_for_jmap_account
+from suite.mail.doctype.user_account.user_account import get_user_for_jmap_account, holds_account
 from suite.mail.jmap import (
     JMAP_REFUSALS,
     chunked_get,
@@ -245,7 +245,7 @@ def parse_contact_card_name(name: str) -> tuple[str, str]:
     return account, id
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_delete(names: JSONList[str]) -> None:
     """Delete multiple Contact Cards based on their names."""
 
@@ -260,7 +260,7 @@ def bulk_delete(names: JSONList[str]) -> None:
     frappe.msgprint(_("Contact Cards deleted successfully."), alert=True)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_contact_card(
     account: str,
     address_book_ids: list[str],
@@ -292,7 +292,7 @@ def add_contact_card(
     frappe.throw(_(format_set_error(response.not_created.get(creation_id))), title=title)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_add_contact_cards(account: str, contact_cards: list[dict], raise_exception: bool = True) -> None:
     """Adds multiple contact cards for the given account and returns their IDs."""
 
@@ -353,12 +353,12 @@ def fetch_contact_cards(
 def get_contact_cards(account: str, ids: list[str]) -> list[dict]:
     """Returns a list of contact cards for the provided IDs in the same order as ids."""
 
-    # Ownership has to be settled before the cache is read, not just before the fetch: the only
-    # check used to sit inside the "ids_to_fetch" branch, so a request whose ids were all cached
-    # returned another account's contacts without ever being authorized.
-    get_user_for_jmap_account(account, raise_exception=True)
+    user = get_user_for_jmap_account(account, raise_exception=True)
 
-    cached_contact_cards = _get_cached_contact_cards(account, ids)
+    holds = holds_account(account, user)
+    cached_contact_cards: dict[str, dict | None] = {}
+    if holds:
+        cached_contact_cards = _get_cached_contact_cards(account, ids)
 
     contact_cards = {}
     ids_to_fetch = []
@@ -384,13 +384,13 @@ def get_contact_cards(account: str, ids: list[str]) -> list[dict]:
             contact_cards_to_cache[contact_card["id"]] = contact_card
             contact_cards[contact_card["id"]] = contact_card
 
-        if contact_cards_to_cache:
+        if contact_cards_to_cache and holds:
             _cache_contact_cards(account, contact_cards_to_cache)
 
     return [contact_cards[id] for id in ids if id in contact_cards]
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_contact_card(
     account: str,
     id: str,
@@ -463,7 +463,6 @@ def contact_card_update_address_books(
             client, lambda b, chunk: b.contacts.contact_card.set(update={id: payload for id in chunk}), ids
         )
     except JMAP_REFUSALS as e:
-        # Chunks before the refused one are applied: their cached copies are stale either way.
         _remove_cached_contact_cards(account, ids)
         frappe.throw(_(format_method_error(e)), title=title)
 
@@ -474,14 +473,14 @@ def contact_card_update_address_books(
     _remove_cached_contact_cards(account, ids)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def contact_card_add_to_address_book(account: str, ids: list[str], address_book_id: str) -> None:
     """Adds the provided contact cards to an address book."""
 
     return contact_card_update_address_books(account, ids, add_address_book_id=address_book_id)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def contact_card_remove_from_address_book(
     account: str,
     ids: list[str],
@@ -492,7 +491,7 @@ def contact_card_remove_from_address_book(
     return contact_card_update_address_books(account, ids, remove_address_book_id=address_book_id)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def contact_card_move_between_address_books(
     account: str, ids: list[str], from_address_book_id: str, to_address_book_id: str
 ) -> None:
@@ -506,7 +505,7 @@ def contact_card_move_between_address_books(
     )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def contact_card_move_to_address_book(
     account: str,
     ids: list[str],
@@ -517,7 +516,7 @@ def contact_card_move_to_address_book(
     return contact_card_update_address_books(account, ids, move_to_address_book_id=address_book_id)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def delete_contact_cards(account: str, ids: list[str]) -> None:
     """Deletes contact cards for the given account by its IDs."""
 
@@ -527,7 +526,6 @@ def delete_contact_cards(account: str, ids: list[str]) -> None:
     except JMAP_REFUSALS as e:
         frappe.throw(_(format_method_error(e)), title=_("Contact Card Deletion Error"))
     finally:
-        # Chunks before a refused one are applied: the cached copies go in every case.
         _remove_cached_contact_cards(account, ids)
 
 
@@ -550,14 +548,8 @@ def _cache_contact_cards(account: str, contact_cards: dict[str, dict]) -> None:
     store = get_data_store(account)
     store.set_many(Entity.CONTACT_CARD, items=contact_cards)
 
-    # Feed contact addresses into the shared address index; never let indexing break caching.
-    # Uncounted: the whole address book is re-cached on every contact sync, and a contact card says
-    # who someone is, not how much mail they are on — counting it would rank contacts the user never
-    # writes to above the addresses they actually correspond with.
     try:
-        get_email_address_index(account).index_addresses(
-            _contact_addresses(contact_cards.values()), count=False
-        )
+        get_email_address_index(account).index_addresses(_contact_addresses(contact_cards.values()))
     except Exception:
         log_mail_error(
             _("Failed to index contact addresses for search"), frappe.get_traceback(with_context=True)
@@ -576,25 +568,21 @@ def _remove_cached_contact_cards(account: str, ids: list[str]) -> None:
 
 
 def _contact_addresses(contact_cards: list[dict]) -> list[dict]:
-    """Flatten cached contact cards into {name, email} address dicts, one per email address."""
+    """Flatten cached contact cards into contact address dicts, one per email address."""
 
     addresses = []
     for contact_card in contact_cards:
         name = contact_card.get("full_name")
         for email in contact_card.get("emails") or []:
-            addresses.append({"name": name, "email": email.get("address")})
+            addresses.append({"name": name, "email": email.get("address"), "is_contact": True})
 
     return addresses
 
 
-# Every JSContact property, requested explicitly so a server trimming its default set
-# cannot silently drop fields the formatter reads.
 CARD_PROPERTIES = [
-    # --- JMAP-specific ---
     "id",
     "addressBookIds",
     "blobId",
-    # --- JSContact core fields ---
     "uid",
     "kind",
     "prodId",
@@ -867,8 +855,6 @@ def format_contact_card(account: str, address_book_map: dict, contact_card: dict
         "addresses": addresses,
         "created_at": creation,
         "updated_at": modified,
-        # Fallback stays in the ``...Z`` shape so the field parses with one rule whether or
-        # not the server supplied real timestamps.
         "creation": creation or modified or utcnow(),
         "modified": modified or creation or utcnow(),
     }

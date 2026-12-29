@@ -26,7 +26,6 @@ from suite.mail.jmap import SuiteJMAPClient
 
 CORE = "urn:ietf:params:jmap:core"
 URNS = [CORE, "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:calendars:parse"]
-# No account a mail server hands out: the seeded mark and the list totals are cached under it.
 ACCOUNT = "refused-reads"
 USER = "user@example.test"
 REASON = "The calendar store is offline."
@@ -98,12 +97,7 @@ class InviteDetails(RefusedReadsTestCase):
 
 
 class Calendars(RefusedReadsTestCase):
-    def test_a_refused_listing_is_an_empty_one(self):
-        self.refuse("Calendar/get")
-
-        self.assertEqual(calendar.fetch_calendars(ACCOUNT), [])
-
-    def test_a_refused_listing_leaves_the_count_of_the_last_one(self):
+    def test_a_refused_listing_is_empty_and_leaves_the_previous_count(self):
         self.count_for_any_account(calendar)
         calendars = [
             {
@@ -121,8 +115,8 @@ class Calendars(RefusedReadsTestCase):
         calendar.fetch_calendars(ACCOUNT)
 
         self.refuse("Calendar/get")
-        calendar.fetch_calendars(ACCOUNT)
 
+        self.assertEqual(calendar.fetch_calendars(ACCOUNT), [])
         self.assertEqual(calendar.Calendar.get_count(filters=[["Calendar", "account", "=", ACCOUNT]]), 2)
 
     def test_a_refused_read_of_one_calendar_says_why(self):
@@ -139,7 +133,6 @@ class Calendars(RefusedReadsTestCase):
         self.assert_fails_with_the_reason(api.delete_calendar, ACCOUNT, "cal-1")
 
     def test_a_calendar_that_cannot_be_read_first_is_not_deleted(self):
-        # The read is what tells the default calendar, which stays, from one that may go.
         self.refuse("Calendar/get")
 
         self.assert_fails_with_the_reason(api.delete_calendar, ACCOUNT, "cal-1")
@@ -154,7 +147,6 @@ class EventSeries(RefusedReadsTestCase):
         api.enrich_events_with_master_data(ACCOUNT, events)
 
         self.assertEqual(events, [{"id": "e1", "title": "Standup"}, {"id": "e2", "title": "Review"}])
-        # Asked and refused, not a lookup that was never made.
         self.assertEqual([call["ids"] for call in self.sent("CalendarEvent/get")], [["e1", "e2"]])
 
 
@@ -201,7 +193,6 @@ class DefaultAlerts(RefusedReadsTestCase):
 
         self.assertEqual(len(self.sent("Calendar/set")), 1)
         self.assertEqual(len(self.server.requests), asked)
-        # On record once, with the calendar and the server's reason.
         self.logged.assert_called_once()
         self.assertIn(f"cal-2: {REASON}", self.logged.call_args.args[1])
 
@@ -209,17 +200,31 @@ class DefaultAlerts(RefusedReadsTestCase):
         self.one_calendar_refuses_its_alerts()
         calendar.ensure_default_alerts(ACCOUNT)
 
-        # What creating a calendar does, so the new one is not left waiting on the refusal.
-        calendar.forget_default_alerts_seeded(ACCOUNT)
+        [first_seed] = self.sent("Calendar/set")
+        self.server.handle(
+            "Calendar/set", lambda args, _: {"created": {key: {"id": "cal-3"} for key in args["create"]}}
+        )
+        self.assertEqual(api.create_calendar(ACCOUNT, "Project"), f"{ACCOUNT}|cal-3")
+        self.server.respond(
+            "Calendar/get",
+            {
+                "state": "s2",
+                "list": [{"id": "cal-1", **first_seed["update"]["cal-1"]}, {"id": "cal-2"}, {"id": "cal-3"}],
+                "notFound": [],
+            },
+        )
+        self.server.respond("Calendar/set", {"updated": {"cal-2": None, "cal-3": None}})
+
         calendar.ensure_default_alerts(ACCOUNT)
 
-        self.assertEqual(len(self.sent("Calendar/set")), 2)
+        seeds = [call["update"] for call in self.sent("Calendar/set") if "update" in call]
+        self.assertEqual([set(update) for update in seeds], [{"cal-1", "cal-2"}, {"cal-2", "cal-3"}])
+        self.assertEqual(set(seeds[1]["cal-3"]), {"defaultAlertsWithTime", "defaultAlertsWithoutTime"})
 
     def test_a_calendar_that_refused_its_alerts_is_asked_again_once_the_back_off_is_over(self):
         self.one_calendar_refuses_its_alerts()
         calendar.ensure_default_alerts(ACCOUNT)
 
-        # The hour passes: the back-off mark expires, and nothing else stands in the way.
         frappe.cache.delete_value(calendar._default_alerts_back_off_key(ACCOUNT))
         calendar.ensure_default_alerts(ACCOUNT)
 
@@ -262,7 +267,6 @@ class EventNotifications(RefusedReadsTestCase):
         notifications, total = event_notification.fetch_event_notifications(ACCOUNT)
 
         self.assertEqual(notifications, [])
-        # Not known, which is not the same as none.
         self.assertIsNone(total)
 
     def test_a_refused_listing_leaves_the_count_of_the_last_one(self):
@@ -300,18 +304,12 @@ class EventNotifications(RefusedReadsTestCase):
         self.assertEqual(event_notification.get_event_notifications(ACCOUNT, ["n1"]), [])
 
     def test_asking_for_no_ids_asks_the_server_nothing(self):
-        # `ids: []` must not turn into "every notification".
         self.assertEqual(event_notification.fetch_notifications(self.client, []), [])
         self.assertEqual(self.server.requests, [])
 
 
 class ParticipantIdentities(RefusedReadsTestCase):
-    def test_a_refused_listing_is_an_empty_one(self):
-        self.refuse("ParticipantIdentity/get")
-
-        self.assertEqual(participant_identity.fetch_participant_identities(ACCOUNT), [])
-
-    def test_a_refused_listing_leaves_the_count_of_the_last_one(self):
+    def test_a_refused_listing_is_empty_and_leaves_the_previous_count(self):
         self.count_for_any_account(participant_identity)
         identities = [
             {"id": id, "name": id, "isDefault": False, "calendarAddress": f"mailto:{id}@example.test"}
@@ -321,9 +319,9 @@ class ParticipantIdentities(RefusedReadsTestCase):
         participant_identity.fetch_participant_identities(ACCOUNT)
 
         self.refuse("ParticipantIdentity/get")
-        participant_identity.fetch_participant_identities(ACCOUNT)
 
         filters = [["Participant Identity", "account", "=", ACCOUNT]]
+        self.assertEqual(participant_identity.fetch_participant_identities(ACCOUNT), [])
         self.assertEqual(participant_identity.ParticipantIdentity.get_count(filters=filters), 2)
 
     def test_a_refused_read_of_one_identity_says_why(self):

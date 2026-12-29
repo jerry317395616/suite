@@ -1,31 +1,57 @@
 import './index.css'
 
-import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import { spritePlugin } from 'frappe-ui/experimental'
+import { createApp } from 'vue'
 
 import App from '@/App.vue'
-import router from '@/router'
-import { configureFrappeUI } from '@/boot/config'
-import { translationPlugin } from '@/boot/translation'
-import { userResource, getSessionUser } from '@/boot/session'
+import { installEventReminders } from '@/apps/calendar'
+import { installMailReminders } from '@/apps/mail'
+import { clearSlidesUserData } from '@/apps/slides/utils/serviceWorker'
 import { initSentry } from '@/boot/sentry'
+import { documentTypes } from '@/composition/documentRegistry'
+import { watchBuild } from '@/platform/build'
+import { DOCUMENT_TYPES_KEY } from '@/platform/contracts'
+import { initializeCursor } from '@/platform/cursor'
+import { installErrorLog } from '@/platform/error-log'
+import { installApiErrorHandler } from '@/platform/server-state'
+import { useSession } from '@/platform/session'
+import { initializeTheme } from '@/platform/theme'
+import { installUserTimeZone } from '@/platform/time-zone'
+import { translationPlugin, ready as translationsReady } from '@/platform/translation'
+import router, { preloadAvailableAreas, preloadPage } from '@/router'
 
-// One frappe-ui resource/session configuration for the whole suite.
-configureFrappeUI()
-if (getSessionUser()) {
-  userResource.fetch()
-}
+initializeCursor()
+installUserTimeZone()
+watchBuild()
+installEventReminders({ open: (path) => void router.push(path) })
+installMailReminders({ open: (path) => void router.push(path) })
 
 const app = createApp(App)
+app.use(translationPlugin)
+app.provide(DOCUMENT_TYPES_KEY, documentTypes)
 
-await initSentry(app, router)
+useSession().onLogout(clearSlidesUserData)
+
+import('@/shell/ShellLayout.vue').catch(() => {})
+void translationsReady.then(() => preloadPage(window.location.pathname))
+
+void initializeTheme()
+await Promise.all([
+  initSentry(app, router),
+  translationsReady,
+  import('@/boot/config').catch((error: unknown) => console.error(error)),
+])
+
+installErrorLog(app)
+installApiErrorHandler(app)
 
 app.use(createPinia())
 app.use(router)
-app.use(spritePlugin)
-app.use(translationPlugin)
 
-router.isReady().then(() => {
-  app.mount('#app')
-})
+router
+  .isReady()
+  .catch(() => {})
+  .then(() => {
+    app.mount('#app')
+    preloadAvailableAreas()
+  })

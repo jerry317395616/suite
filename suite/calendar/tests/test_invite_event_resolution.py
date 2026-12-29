@@ -69,7 +69,6 @@ class InviteEventResolution(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-        # Refusals of events other than the invite's are logged, not raised.
         patcher = mock.patch.object(invites, "log_error")
         self.logged = patcher.start()
         self.addCleanup(patcher.stop)
@@ -104,7 +103,7 @@ class InviteEventResolution(unittest.TestCase):
         self.server.handle("CalendarEvent/set", answer)
 
     def ensure(self, *events: dict) -> str:
-        return invites._ensure_on_calendar(self.client, ACCOUNT, list(events))
+        return invites.ensure_on_calendar(self.client, ACCOUNT, list(events))
 
     def test_a_new_invite_resolves_to_the_event_it_created(self):
         self.searchable([])
@@ -119,21 +118,17 @@ class InviteEventResolution(unittest.TestCase):
         self.assertEqual(self.ensure(INVITE, OTHER), "id-invite")
 
     def test_a_repeated_add_waits_for_the_invites_own_event_to_become_searchable(self):
-        # Both were added a moment ago, so the index knows neither and the server refuses both as
-        # duplicates; the other event then becomes searchable before the invite's does.
         self.searchable([], ["id-other"], ["id-invite", "id-other"])
         self.created()
 
         self.assertEqual(self.ensure(INVITE, OTHER), "id-invite")
 
     def test_another_event_being_refused_does_not_keep_the_reader_from_the_invite(self):
-        # The invite's own event is on the calendar; the file's other event is refused for good.
         self.searchable(["id-invite"])
         self.created()
 
         self.assertEqual(self.ensure(INVITE, OTHER), "id-invite")
 
-        # Left out, not silently: the refusal is on record with the server's reason.
         self.assertIn(DUPLICATE["description"], self.logged.call_args.kwargs["message"])
 
     def test_an_invite_just_created_is_returned_though_another_event_was_refused(self):
@@ -144,7 +139,14 @@ class InviteEventResolution(unittest.TestCase):
 
     def test_a_refusal_that_is_no_duplicate_fails_with_the_servers_reason(self):
         self.searchable([])
-        self.created()
+        reason = "You cannot add events to this calendar."
+
+        def refuse_creation(args: dict, _server: FakeJMAPServer) -> dict:
+            ((creation_id, event),) = args["create"].items()
+            self.assertEqual(event["uid"], "uid-invite")
+            return {"notCreated": {creation_id: {"type": "forbidden", "description": reason}}}
+
+        self.server.handle("CalendarEvent/set", refuse_creation)
 
         with (
             mock.patch.object(invites, "SETTLE_TIMEOUT", 0),
@@ -152,10 +154,9 @@ class InviteEventResolution(unittest.TestCase):
         ):
             self.ensure(INVITE)
 
-        self.assertIn(DUPLICATE["description"], str(raised.exception))
+        self.assertIn(reason, str(raised.exception))
 
     def test_an_invite_the_file_carries_twice_resolves_to_the_copy_that_was_created(self):
-        # One uid, two events: the server takes the first and refuses the second as its duplicate.
         self.searchable([])
         self.created(uid_invite="id-invite")
 

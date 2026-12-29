@@ -58,13 +58,11 @@ class TestMailMailboxes(StalwartIntegrationTestCase):
         self.assertEqual(mailbox["automation_rules"]["emails_from"], self.other.email)
         self.assertTrue(mailbox["automation_rules"]["mark_as_read"])
 
-        # A nested mailbox under the new one.
         child_name = unique_name("subfolder")
         with self.set_user(self.member.email):
             create_mailbox(self.account, child_name, parent=mailbox["id"])
         self.assertIsNotNone(self._mailbox_by_name(child_name))
 
-        # Rename + drop the automation rules.
         renamed = f"{name}-renamed"
         with self.set_user(self.member.email):
             update_mailbox(
@@ -80,7 +78,6 @@ class TestMailMailboxes(StalwartIntegrationTestCase):
         self.assertEqual(updated["color"], "#00ff00")
         self.assertIsNone(updated.get("automation_rules"))
 
-        # Delete (child first, then parent) - server mailbox and settings row both go.
         child = self._mailbox_by_name(child_name)
         with self.set_user(self.member.email):
             delete_mailbox(self.account, child["id"], child_name)
@@ -101,7 +98,6 @@ class TestMailMailboxes(StalwartIntegrationTestCase):
             first_id = self._mailbox_by_name(first)["id"]
             second_id = self._mailbox_by_name(second)["id"]
 
-            # Move the first mailbox after the second; the listing still holds both.
             update_mailbox_position(self.account, first_id, prior_mailbox_id=second_id)
         self.assertIsNotNone(self._mailbox_by_name(first))
         self.assertIsNotNone(self._mailbox_by_name(second))
@@ -114,8 +110,6 @@ class TestMailMailboxes(StalwartIntegrationTestCase):
         with more folders than that used to lose the ones sorting last, silently.
         """
 
-        # Two past the page whatever the account already holds, so the tail is always the part
-        # a page would cut.
         existing = self._mailboxes()
         names = [unique_name("page") for _ in range(max(2, 22 - len(existing)))]
 
@@ -129,7 +123,6 @@ class TestMailMailboxes(StalwartIntegrationTestCase):
                 self.assertGreater(len(listed), 20)
                 self.assertLessEqual(set(names), {m["_name"] for m in listed})
 
-                # A caller that does ask for a page still gets one.
                 self.assertEqual(len(fetch_mailboxes(self.account, limit=20)), 20)
             finally:
                 delete_mailboxes(self.account, ids)
@@ -141,13 +134,13 @@ class TestMailMailboxes(StalwartIntegrationTestCase):
             mailboxes = {(m["role"] or "").lower(): m["id"] for m in get_mailboxes(self.account)}
             move_mails(self.account, [thread["id"]], mailboxes["trash"])
             self.wait_until(
-                lambda: get_threads(self.account, mailboxes["trash"], limit=20)[0],
+                lambda: get_threads(self.account, mailboxes["trash"], limit=20)["rows"],
                 message="Moved mail did not appear in Trash.",
             )
 
             empty_user_mailbox(self.account, mailboxes["trash"])
             self.wait_until(
-                lambda: not get_threads(self.account, mailboxes["trash"], limit=20)[0],
+                lambda: not get_threads(self.account, mailboxes["trash"], limit=20)["rows"],
                 message="Trash still has threads after emptying.",
             )
 

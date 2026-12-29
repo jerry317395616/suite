@@ -2,7 +2,7 @@ import { test, expect, joinFromPreview, appUrl } from "../fixtures/test";
 
 const lobbyTransitionTimeout = process.env.CI ? 60_000 : 30_000;
 
-test.describe("Restricted meeting", { tag: "@meet-group-1" }, () => {
+test.describe("Restricted meeting", () => {
 	test("guest waits for approval and host can admit from people panel", async ({
 		hostPage,
 		createMeeting,
@@ -12,7 +12,6 @@ test.describe("Restricted meeting", { tag: "@meet-group-1" }, () => {
 		const guest = await createParticipant();
 		const guestName = `Guest Restricted ${test.info().parallelIndex}`;
 
-		// Host must be in the meeting before admit controls appear.
 		await hostPage.goto(appUrl(`/meet/${meetingId}`));
 		await joinFromPreview(hostPage);
 
@@ -21,8 +20,8 @@ test.describe("Restricted meeting", { tag: "@meet-group-1" }, () => {
 		const guestNameInput = guest.page.getByPlaceholder("John Doe");
 		await guestNameInput.fill(guestName);
 		await expect(guestNameInput).toHaveValue(guestName);
-		await expect(guest.page.getByRole("button", { name: "Join Meeting" })).toBeEnabled();
-		await guest.page.getByRole("button", { name: "Join Meeting" }).click();
+		await expect(guest.page.getByRole("button", { name: "Join meeting" })).toBeEnabled();
+		await guest.page.getByRole("button", { name: "Join meeting" }).click();
 
 		await expect(
 			guest.page.getByRole("heading", { name: "Waiting to be admitted" }),
@@ -35,7 +34,7 @@ test.describe("Restricted meeting", { tag: "@meet-group-1" }, () => {
 		await joinRequest.getByRole("button", { name: "Admit" }).click();
 
 		await expect(guest.page.getByTestId("meeting-layout")).toBeVisible();
-		await expect(guest.page.getByRole("button", { name: "End Call" })).toBeVisible();
+		await expect(guest.page.getByRole("button", { name: "End call" })).toBeVisible();
 	});
 
 	test("guest in restricted lobby can't join meeting when rejected", async ({
@@ -55,8 +54,8 @@ test.describe("Restricted meeting", { tag: "@meet-group-1" }, () => {
 		const guestNameInput = guest.page.getByPlaceholder("John Doe");
 		await guestNameInput.fill(guestName);
 		await expect(guestNameInput).toHaveValue(guestName);
-		await expect(guest.page.getByRole("button", { name: "Join Meeting" })).toBeEnabled();
-		await guest.page.getByRole("button", { name: "Join Meeting" }).click();
+		await expect(guest.page.getByRole("button", { name: "Join meeting" })).toBeEnabled();
+		await guest.page.getByRole("button", { name: "Join meeting" }).click();
 
 		await expect(
 			guest.page.getByRole("heading", { name: "Waiting to be admitted" }),
@@ -72,14 +71,17 @@ test.describe("Restricted meeting", { tag: "@meet-group-1" }, () => {
 		await expect(joinRequest).toHaveCount(0, {
 			timeout: lobbyTransitionTimeout,
 		});
-		await expect(
-			guest.page.getByText("Your join request was denied by the meeting host"),
-		).toBeVisible({ timeout: lobbyTransitionTimeout });
+		await expect
+			.poll(() => {
+				const url = guest.page.url();
+				return url.includes("/login") || url.endsWith("/meet/");
+			}, { timeout: lobbyTransitionTimeout })
+			.toBe(true);
 
 		await guest.page.goto(appUrl(`/meet/${meetingId}`));
 		await expect(guest.page.getByRole("heading", { name: "Ready to join?" })).toBeVisible();
 		await guest.page.getByPlaceholder("John Doe").fill(guestName);
-		await guest.page.getByRole("button", { name: "Join Meeting" }).click();
+		await guest.page.getByRole("button", { name: "Join meeting" }).click();
 
 		await expect(
 			guest.page.getByRole("heading", { name: "Waiting to be admitted" }),

@@ -28,13 +28,13 @@ class Condition:
 
 @dataclass(frozen=True)
 class ConditionList:
-    conditions: tuple[Condition, ...]  # AND
+    conditions: tuple[Condition, ...]
 
 
 @dataclass(frozen=True)
 class TaggedList:
-    resource_href: str | None  # None = the request-URI (No-tag-list)
-    lists: tuple[ConditionList, ...]  # OR
+    resource_href: str | None
+    lists: tuple[ConditionList, ...]
 
 
 @dataclass(frozen=True)
@@ -108,7 +108,17 @@ def parse_if_header(value: str | None) -> IfHeader:
     position = 0
 
     def flush_group():
+        """Close the group a Resource-Tag opened, or refuse a tag with no list.
+
+        `Tagged-list = Resource-Tag 1*List` (§10.4.2), so a tag standing alone
+        is not the grammar. Dropping it silently is how a header cut off after
+        a complete list still evaluated: `(<token> [etag]) </dav/other>` read
+        as the first list on its own, and the write it guards happened on the
+        half that arrived.
+        """
         nonlocal current_lists
+        if current_href is not None and not current_lists:
+            raise BadIfHeader("Resource-Tag with no state list in If header.")
         if current_lists:
             groups.append(TaggedList(current_href, tuple(current_lists)))
             current_lists = []
@@ -135,11 +145,12 @@ def parse_if_header(value: str | None) -> IfHeader:
         elif match.group("not"):
             if conditions is None:
                 raise BadIfHeader("Not outside a list.")
+            if negate:
+                raise BadIfHeader("Repeated Not in If header condition.")
             negate = True
         elif match.group("token") is not None:
             content = match.group("token")
             if conditions is None:
-                # a Resource-Tag starts a new tagged group
                 flush_group()
                 current_href = content
             else:

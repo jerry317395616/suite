@@ -3,7 +3,7 @@ githubConfigSecret: arc-github-app
 
 runnerScaleSetName: suite-e2e-drive
 minRunners: 0
-maxRunners: 2
+maxRunners: 8
 
 controllerServiceAccount:
   namespace: arc-system
@@ -17,7 +17,7 @@ template:
     automountServiceAccountToken: false
     initContainers:
       - name: init-dind-externals
-        image: ghcr.io/frappe/suite-actions-runner:2.336.0
+        image: ghcr.io/frappe/suite-actions-runner:2.338.2
         imagePullPolicy: Always
         command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
         volumeMounts:
@@ -45,7 +45,7 @@ template:
             cpu: 250m
             memory: 512Mi
           limits:
-            cpu: "2"
+            cpu: "4"
             memory: 2Gi
         volumeMounts:
           - name: work
@@ -56,7 +56,7 @@ template:
             mountPath: /home/runner/externals
     containers:
       - name: runner
-        image: ghcr.io/frappe/suite-actions-runner:2.336.0
+        image: ghcr.io/frappe/suite-actions-runner:2.338.2
         imagePullPolicy: Always
         command: ["/home/runner/run.sh"]
         env:
@@ -69,13 +69,15 @@ template:
             cpu: "2"
             memory: 6Gi
           limits:
-            cpu: "2"
+            cpu: "10"
             memory: 13Gi
         volumeMounts:
           - name: work
             mountPath: /home/runner/_work
           - name: dind-sock
             mountPath: /var/run
+          - name: dshm
+            mountPath: /dev/shm
     volumes:
       - name: work
         emptyDir:
@@ -85,3 +87,7 @@ template:
       - name: dind-externals
         emptyDir:
           sizeLimit: 1Gi
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 2Gi

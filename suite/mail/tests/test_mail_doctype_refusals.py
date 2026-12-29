@@ -20,7 +20,6 @@ from suite.mail.doctype.address_book import address_book
 from suite.mail.doctype.contact_card import contact_card
 from suite.mail.doctype.mailbox import mailbox
 from suite.mail.doctype.sieve_script import sieve_script
-from suite.mail.doctype.vacation_response import vacation_response
 from suite.mail.jmap import MailServerUnavailableError, SuiteJMAPClient
 
 CORE = "urn:ietf:params:jmap:core"
@@ -35,7 +34,7 @@ URNS = [
 ACCOUNT = "f7"
 USER = "user@example.test"
 SCRIPT = 'require ["fileinto"];\nkeep;\n'
-DOCTYPES = (address_book, contact_card, mailbox, sieve_script, vacation_response)
+DOCTYPES = (address_book, contact_card, mailbox, sieve_script)
 
 
 def _server(
@@ -73,8 +72,6 @@ class _Doctypes(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-        # What jmaplib said of a call it refused is noted in the log file, not shown to the user -
-        # nor put in the Error Log, where a refusal a user can run into is no error.
         patcher = mock.patch.object(suite_jmap.frappe, "logger")
         self.noted = patcher.start().return_value.info
         self.addCleanup(patcher.stop)
@@ -104,14 +101,9 @@ class ReadOnlyAccount(_Doctypes):
 
     def setUp(self) -> None:
         self.serve(_server(isReadOnly=True))
-        # What an update reads before it writes.
         script = {"id": "s1", "name": "bills", "blobId": "B1", "isActive": False}
         self.server.respond("SieveScript/get", {"state": "s", "list": [script], "notFound": []})
         self.server.respond("SieveScript/query", {"queryState": "q", "ids": [], "position": 0, "total": 0})
-        self.server.respond(
-            "VacationResponse/get",
-            {"state": "v", "list": [{"id": "singleton", "isEnabled": False}], "notFound": []},
-        )
 
     def assert_refused(self, write, *args, **kwargs) -> None:
         with self.assertRaises(frappe.ValidationError) as raised:
@@ -173,9 +165,6 @@ class ReadOnlyAccount(_Doctypes):
     def test_a_sieve_script_is_not_deleted(self):
         self.assert_refused(sieve_script.SieveScript._delete_sieve_scripts, ACCOUNT, ["s1"])
 
-    def test_a_vacation_response_is_not_updated(self):
-        self.assert_refused(vacation_response.update_vacation_response, ACCOUNT, True, subject="Away")
-
 
 class UnofferedCall(_Doctypes):
     """A call the session has no account or no capability for is refused in the user's words;
@@ -191,8 +180,6 @@ class UnofferedCall(_Doctypes):
         self.assertIn("Mailbox/set needs an accountId", self.note())
 
     def test_a_method_the_session_does_not_provide_says_so_plainly(self):
-        # jmaplib refuses the method where it is queued by name. No doctype queues one that
-        # way, so this is the refusal itself, put through what the doctypes put theirs through.
         self.serve(_server(urns=[CORE, "urn:ietf:params:jmap:mail"]))
         client = mailbox.get_account_client(ACCOUNT)
 
@@ -298,14 +285,12 @@ class PartlyRefused(_Doctypes):
             self.position({"updated": {"m3": None}, "notUpdated": refused})
 
     def test_a_neighbour_left_out_of_place_by_its_refusal_is_not_reported_as_the_order_asked_for(self):
-        # Making room renumbers m2, m1, m3 to 1000, 2000, 3000. Left at 201, m3 lists first.
         refused = {"m3": {"type": "forbidden", "description": "The mailbox cannot be moved."}}
 
         with self.assertRaisesRegex(frappe.ValidationError, "The mailbox cannot be moved."):
             self.position({"updated": {"m1": None, "m2": None}, "notUpdated": refused})
 
     def test_a_refused_neighbour_that_lists_where_it_would_have_is_only_logged(self):
-        # Left at 200, m2 still lists before m1 at 2000 and m3 at 3000.
         refused = {"m2": {"type": "forbidden", "description": "The mailbox cannot be moved."}}
 
         with mock.patch.object(mailbox, "log_mail_error") as logged:
@@ -324,23 +309,6 @@ class PartlyRefused(_Doctypes):
             mailbox.delete_mailboxes(ACCOUNT, ["m1"])
 
         self.assertIn("the store is locked", logged.call_args.args[1])
-
-    def test_a_vacation_response_the_server_refuses_as_an_object_is_not_reported_saved(self):
-        self.server.respond(
-            "VacationResponse/get",
-            {"state": "v", "list": [{"id": "singleton", "isEnabled": False}], "notFound": []},
-        )
-        self.server.respond("SieveScript/query", {"queryState": "q", "ids": [], "position": 0, "total": 0})
-        refused = {"singleton": {"type": "invalidProperties", "description": "toDate is before fromDate."}}
-        self.server.respond("VacationResponse/set", {"notUpdated": refused})
-
-        with (
-            mock.patch.object(vacation_response, "set_last_active_sieve_script_id") as remembered,
-            self.assertRaisesRegex(frappe.ValidationError, "toDate is before fromDate."),
-        ):
-            vacation_response.update_vacation_response(ACCOUNT, True, subject="Away")
-
-        remembered.assert_not_called()
 
 
 class LargeRead(_Doctypes):

@@ -15,14 +15,15 @@ from lxml import etree
 from werkzeug.http import parse_date
 from werkzeug.wrappers import Response
 
-from suite.drive.api.permissions import user_has_permission
-from suite.drive.webdav import deadprops, pathmap, perms
+from suite.drive._core import nodes as node_core
+from suite.drive._core.access import require
+from suite.drive._core.roles import EDIT
+from suite.drive.webdav import deadprops, pathmap
 from suite.drive.webdav.conditional import evaluate_preconditions
 from suite.drive.webdav.context import DavContext
 from suite.drive.webdav.errors import BadRequest, Forbidden, NotFoundError
 from suite.drive.webdav.xmlutil import XML_BODY_CAP, MultistatusBuilder, dav, parse_xml
 
-# the live DAV: set this server computes — never client-writable
 PROTECTED = frozenset(
     dav(name)
     for name in (
@@ -45,27 +46,22 @@ WIN32_MTIME = "{urn:schemas-microsoft-com:}Win32LastModifiedTime"
 
 @dataclass
 class Instruction:
-    action: str  # "set" | "remove"
+    action: str
     tag: str
-    element: etree._Element | None  # for sets
+    element: etree._Element | None
     status: int = 200
     condition: str | None = None
 
 
 def handle(ctx: DavContext) -> Response:
     resolved = pathmap.resolve(ctx.segments, ctx.user)
-    if resolved.root == "virtual" and resolved.is_mount:
-        raise Forbidden("Cannot modify the namespace root.")
+    if resolved.is_mount:
+        raise Forbidden("Cannot modify the WebDAV namespace root's properties.")
     if not resolved.exists:
         raise NotFoundError("Resource not found.")
 
-    row = resolved.entity
-    # an unreadable resource is 404, not 403 — indistinguishable from absent,
-    # matching GET/PROPFIND so write verbs don't leak existence
-    if not perms.resolve_entity_access(row, ctx.user)["read"]:
-        raise NotFoundError("Resource not found.")
-    if not user_has_permission(row.name, "write"):
-        raise Forbidden("You cannot modify this resource's properties.")
+    row = resolved.node
+    require(row, EDIT, ctx.principals)
     evaluate_preconditions(ctx.request, row)
 
     from suite.drive.webdav import locks
@@ -77,7 +73,7 @@ def handle(ctx: DavContext) -> Response:
 
     failed = any(instruction.status != 200 for instruction in instructions)
     if not failed:
-        _apply(row, instructions)
+        _apply(ctx, row, instructions)
 
     return _multistatus(ctx, resolved, instructions, failed)
 
@@ -105,7 +101,6 @@ def _parse_body(ctx: DavContext) -> list[Instruction]:
 
 
 def _validate(row: frappe._dict, instructions: list[Instruction]) -> None:
-    additions = 0
     for instruction in instructions:
         if instruction.tag in PROTECTED:
             instruction.status = 403
@@ -115,24 +110,28 @@ def _validate(row: frappe._dict, instructions: list[Instruction]) -> None:
                 instruction.status = 507
             elif instruction.tag == WIN32_MTIME and not parse_date(instruction.element.text or ""):
                 instruction.status = 409
-            else:
-                additions += 1
 
-    if additions and deadprops.count(row.name) + additions > deadprops.MAX_PROPS_PER_ENTITY:
+    pending = {i.tag for i in instructions if i.action == "set" and i.status == 200}
+    additions = pending - deadprops.existing_tags(row.name, pending)
+
+    if additions and deadprops.count(row.name) + len(additions) > deadprops.MAX_PROPS_PER_ENTITY:
         for instruction in instructions:
             if instruction.action == "set" and instruction.status == 200:
                 instruction.status = 507
 
 
-def _apply(row: frappe._dict, instructions: list[Instruction]) -> None:
+def _apply(ctx: DavContext, row: frappe._dict, instructions: list[Instruction]) -> None:
     for instruction in instructions:
         if instruction.action == "set":
             deadprops.upsert(row.name, instruction.element)
             if instruction.tag == WIN32_MTIME:
-                from suite.drive.webdav.properties import to_site_naive
+                from suite.drive._core.times import to_site_naive
 
-                stamp = to_site_naive(parse_date(instruction.element.text))
-                frappe.db.set_value("File", row.name, "file_modified", stamp, update_modified=False)
+                node_core.update(
+                    ctx.principals,
+                    row.name,
+                    content_modified=to_site_naive(parse_date(instruction.element.text)),
+                )
         else:
             deadprops.remove(row.name, instruction.tag)
 
@@ -143,7 +142,6 @@ def _multistatus(ctx: DavContext, resolved, instructions: list[Instruction], fai
 
     by_status: dict[int, list[etree._Element]] = {}
     for instruction in instructions:
-        # on any failure, untouched instructions report 424 Failed Dependency
         status = 424 if failed and instruction.status == 200 else instruction.status
         by_status.setdefault(status, []).append(etree.Element(instruction.tag))
 

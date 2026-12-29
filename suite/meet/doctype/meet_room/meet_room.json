@@ -1,6 +1,5 @@
 {
  "actions": [],
- "allow_rename": 1,
  "creation": "2025-06-25 15:44:00.661051",
  "doctype": "DocType",
  "engine": "InnoDB",
@@ -13,6 +12,7 @@
    "column_break_1",
    "e2ee_section",
      "e2ee_enabled",
+    "media_call",
     "calendar_event",
     "users_section",
    "co_hosts",
@@ -61,6 +61,15 @@
     "read_only": 1
    },
    {
+    "fieldname": "media_call",
+    "fieldtype": "Long Text",
+    "hidden": 1,
+    "label": "Media Call Authority",
+    "no_copy": 1,
+    "permlevel": 1,
+    "read_only": 1
+   },
+  {
     "description": "Opaque Calendar Event identifier used for recording estimates.",
     "fieldname": "calendar_event",
     "fieldtype": "Data",
@@ -109,6 +118,7 @@
   }
  ],
  "grid_page_length": 50,
+ "in_create": 1,
  "index_web_pages_for_search": 0,
  "links": [],
  "modified": "2026-06-04 12:36:16.782160",
@@ -137,6 +147,7 @@
    "write": 1
   }
  ],
+ "read_only": 1,
  "row_format": "Dynamic",
  "sort_field": "creation",
  "sort_order": "DESC",

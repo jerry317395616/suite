@@ -1,18 +1,18 @@
+import { fromPartial } from '@total-typescript/shoehorn'
 import { beforeEach, describe, expect, it } from 'vitest'
-import type { RouteLocationNormalizedLoaded } from 'vue-router'
+import type { RouteLocationNormalizedLoaded, RouteRecordNormalized } from 'vue-router'
 
 import { setDocumentTitle } from './index'
 
 const HOME = { name: 'slides-home' }
 const EDITOR = { name: 'slides-editor' }
 
-const at = (record: object, title = 'Frappe Slides') =>
-  ({
+const at = (record: Partial<RouteRecordNormalized>, title = 'Frappe Slides') =>
+  fromPartial<RouteLocationNormalizedLoaded>({
     matched: [{ name: 'slides-group' }, record],
     meta: { title },
-  }) as RouteLocationNormalizedLoaded
+  })
 
-/** Two records rendering one component, the way the calendar's four views do. */
 const CalendarView = { name: 'CalendarView' }
 const MONTH = { name: 'calendar-month', components: { default: CalendarView } }
 const AGENDA = { name: 'calendar-agenda', components: { default: CalendarView } }
@@ -32,10 +32,6 @@ describe('setDocumentTitle', () => {
     expect(document.title).toBe('Frappe Slides')
   })
 
-  // Switching the calendar's view is a navigation between four route records
-  // that all render CalendarView. The component stays mounted, so its
-  // usePageMeta never runs again — reset the title here and the tab reads
-  // "Frappe Calendar" for the rest of the session.
   it('leaves the title alone between routes rendering the same view', () => {
     setDocumentTitle(at(AGENDA), at(MONTH))
     expect(document.title).toBe('Presentation - Frappe Slides')

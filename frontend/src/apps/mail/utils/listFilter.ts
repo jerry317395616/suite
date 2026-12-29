@@ -1,98 +1,89 @@
-import { computed, ref, type Component } from 'vue'
-import { Mail as MailIcon, Mails, Paperclip, Star } from 'lucide-vue-next'
+import { Checkbox } from 'frappe-ui'
+import { computed, h, ref } from 'vue'
 
-import { userStore } from '@/apps/mail/stores/user'
-
-/** One entry of the filter menu — what the toolbar hands to Dropdown/AdaptiveDropdown. */
 export interface FilterOption {
-	label: string
-	icon: Component
-	onClick: () => void
-	selected: boolean
-	condition?: () => boolean
+  key: string
+  label: string
+  slots: { prefix: () => ReturnType<typeof h> }
+  onClick: (event?: Event) => void
+  keepOpen: true
+  condition?: () => boolean
+}
+interface ListFilterOptions {
+  onChange: () => void
+  starrable?: () => boolean
+  screenable?: () => boolean
+  drafts?: () => boolean
 }
 
-interface StoredFilterOptions {
-	/**
-	 * What the remembered choice is remembered FOR — a mailbox id, or 'all-inboxes' for the merged
-	 * list. A getter, since the mailbox view switches mailbox without remounting.
-	 */
-	scope: () => string
-	/** Apply the new filter: refetch the first window. */
-	onChange: () => void
-	/**
-	 * Whether the Starred filter is offered. Off inside Trash and inside the Starred list itself,
-	 * where it would filter a list to itself.
-	 */
-	starrable?: () => boolean
-}
+export const useListFilter = ({
+  onChange,
+  starrable = () => true,
+  screenable = () => false,
+  drafts = () => false,
+}: ListFilterOptions) => {
+  const stored = ref<string[]>([])
+  const changed = ref(false)
 
-/**
- * The list filter — All / Unread / Starred / Has attachments — remembered per list, its menu, and the
- * title the toolbar shows for it. All three were duplicated verbatim between the mailbox list and the
- * merged All Inboxes list, down to the localStorage key's shape.
- */
-export const useStoredFilter = ({ scope, onChange, starrable = () => true }: StoredFilterOptions) => {
-	const { userResource } = userStore()
+  const FILTERS = [
+    { key: 'unread', label: () => __('Unread'), offered: () => !drafts() },
+    { key: 'starred', label: () => __('Starred'), offered: () => !drafts() && starrable() },
+    { key: 'has_attachments', label: () => __('Has attachments'), offered: () => true },
+    { key: 'unscreened', label: () => __('Unknown sender'), offered: screenable },
+  ]
 
-	const storageKey = () => `user:${userResource.data?.name}:filter:${scope()}`
+  const active = computed(() => FILTERS.filter((f) => f.offered() && stored.value.includes(f.key)))
 
-	const filter = ref<string | null>(localStorage.getItem(storageKey()) || null)
+  const filter = computed(() => active.value.map((f) => f.key).join(',') || null)
 
-	const setFilter = (value: string | null) => {
-		filter.value = value
-		localStorage.setItem(storageKey(), value ?? '')
-		onChange()
-	}
+  const toggle = (key: string) => {
+    stored.value = stored.value.includes(key)
+      ? stored.value.filter((k) => k !== key)
+      : FILTERS.flatMap((f) => {
+          const mappedValue = f.key
+          return mappedValue === key || stored.value.includes(mappedValue) ? [mappedValue] : []
+        })
+    changed.value = true
+    onChange()
+  }
 
-	/** Re-read the remembered choice after the scope changed (a mailbox switch). */
-	const reloadFilter = () => (filter.value = localStorage.getItem(storageKey()) || null)
+  const clear = () => {
+    if (!stored.value.length) return
+    stored.value = []
+    changed.value = true
+    onChange()
+  }
 
-	// Computed, not a constant array: `selected` is the menu's own boolean field (frappe-ui
-	// reads it as `Boolean(option.selected)`, so it can't be a getter), and it has to be
-	// re-evaluated whenever the filter changes.
-	const FILTER_OPTIONS = computed<FilterOption[]>(() => [
-		{
-			label: __('All'),
-			icon: Mails,
-			onClick: () => setFilter(null),
-			selected: filter.value === null,
-		},
-		{
-			label: __('Unread'),
-			icon: MailIcon,
-			onClick: () => setFilter('unread'),
-			selected: filter.value === 'unread',
-		},
-		{
-			label: __('Starred'),
-			icon: Star,
-			onClick: () => setFilter('starred'),
-			condition: starrable,
-			selected: filter.value === 'starred',
-		},
-		{
-			label: __('Has attachments'),
-			icon: Paperclip,
-			onClick: () => setFilter('has_attachments'),
-			selected: filter.value === 'has_attachments',
-		},
-	])
+  const reloadFilter = () => {
+    stored.value = []
+    changed.value = false
+  }
 
-	/** What the toolbar's filter selector reads. Callers may show something else instead — a
-	 *  selection count, a result count — but this is the filter's own name for itself. */
-	const filterTitle = computed(() => {
-		switch (filter.value) {
-			case 'unread':
-				return __('Unread Mails')
-			case 'starred':
-				return __('Starred Mails')
-			case 'has_attachments':
-				return __('With Attachments')
-			default:
-				return __('All Mails')
-		}
-	})
+  const FILTER_OPTIONS = computed<FilterOption[]>(() =>
+    FILTERS.map((f) => {
+      const ticked = stored.value.includes(f.key)
+      return {
+        key: f.key,
+        label: f.label(),
+        slots: {
+          prefix: () => h(Checkbox, { modelValue: ticked, class: 'pointer-events-none' }),
+        },
+        keepOpen: true as const,
+        onClick: (event?: Event) => {
+          event?.preventDefault()
+          toggle(f.key)
+        },
+        condition: f.offered,
+      }
+    }),
+  )
 
-	return { filter, setFilter, reloadFilter, FILTER_OPTIONS, filterTitle }
+  const filterTitle = computed(() => {
+    if (!active.value.length) return __('All')
+    if (active.value.length > 1)
+      return __('{0} +{1}', [active.value[0].label(), String(active.value.length - 1)])
+    return active.value[0].label()
+  })
+
+  return { filter, changed, reloadFilter, clear, FILTER_OPTIONS, filterTitle }
 }

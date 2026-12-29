@@ -7,12 +7,15 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
-from suite.mail.doctype.user_account.user_account import get_user_jmap_accounts
+from suite.mail.doctype.user_account.user_account import (
+    get_user_jmap_accounts,
+    hide_outranked_accounts,
+    holds_account,
+    outranked_accounts,
+)
 from suite.utils.user import is_suite_admin, is_system_manager
 
-# Screening actions: what happens to future mail from a screened sender.
-REJECT = "Reject"  # discard the incoming mail silently
-SPAM = "Spam"  # file the incoming mail into the Spam (Junk) folder
+SPAM = "Spam"
 
 
 class ScreenedEmailAddress(Document):
@@ -25,7 +28,7 @@ class ScreenedEmailAddress(Document):
         from frappe.types import DF
 
         account: DF.Link | None
-        action: DF.Literal["Spam", "Reject", "Accepted"]
+        action: DF.Literal["Spam", "Accepted"]
         email: DF.Data
     # end: auto-generated types
 
@@ -63,24 +66,15 @@ class ScreenedEmailAddress(Document):
     def on_update(self) -> None:
         from suite.mail.doctype.sieve_script.sieve_script import maybe_build_automation_sieve
 
-        # Global rules (no account) affect every account, so no single script can be rebuilt here.
-        # Rebuilds are deliberately not fanned out either — an admin batches their global changes and
-        # then triggers "Rebuild Automation Sieves" from the list view once.
         if not self.account:
             return
 
-        # Runs on both insert and save. `email` is set_only_once, so on an edit only the action can
-        # change; regenerate on insert (no prior doc) and whenever the action is changed (e.g. switching
-        # Spam <-> Reject in Desk), since that moves the sender between sieve blocks. Skipped when a
-        # caller paused builds for a bulk write (it rebuilds once at the end instead).
         if self.has_value_changed("action"):
-            # Activate the automation script so the screening rule takes effect (unless vacation is active).
             maybe_build_automation_sieve(self.account, activate=True)
 
     def after_delete(self) -> None:
         from suite.mail.doctype.sieve_script.sieve_script import maybe_build_automation_sieve
 
-        # Removing a global rule does not rebuild anything either — see on_update.
         if not self.account:
             return
 
@@ -111,7 +105,7 @@ def get_screened_email_addresses(account: str, action: str | None = None) -> lis
     """Returns the screened email addresses (with their action) for the given account.
 
     Keyed on `account` so every user with access to a shared account sees the same list. Pass
-    `action` to restrict to a single action (e.g. only the Reject rules). `creation` and `modified`
+    `action` to restrict to a single action (e.g. only the Spam rules). `creation` and `modified`
     are included so the settings UI can sort by when a rule was added or last changed (default order).
     """
 
@@ -146,17 +140,19 @@ def get_global_accepted_values() -> set[str]:
 
 
 def is_globally_accepted(email: str, accepted_values: set[str] | None = None) -> bool:
-    """Whether the email is covered by a global Accepted rule — its exact address or its '@domain'.
+    """Whether the email is covered by a global Accepted rule — its exact address, or an '@domain'
+    rule for its domain or a parent domain.
 
     Pass `accepted_values` (from `get_global_accepted_values`) when checking a batch, so the rules
     are fetched once.
     """
 
+    from suite.mail.utils.validation import matches_screened_value
+
     if accepted_values is None:
         accepted_values = get_global_accepted_values()
 
-    email = (email or "").lower()
-    return email in accepted_values or "@" + email.split("@")[-1] in accepted_values
+    return any(matches_screened_value(email, value) for value in accepted_values)
 
 
 def get_effective_screened_email_addresses(account: str) -> list[dict]:
@@ -176,10 +172,10 @@ def get_effective_screened_email_addresses(account: str) -> list[dict]:
 
 def get_permission_query_condition(user: str | None = None) -> str | None:
     user = user or frappe.session.user
+    accounts = [account for account in get_user_jmap_accounts(user) if holds_account(account, user)]
     if is_system_manager(user) or is_suite_admin(user):
-        return ""
+        return hide_outranked_accounts(user, "`tabScreened Email Address`.account", keep=accounts)
 
-    accounts = get_user_jmap_accounts(user)
     if not accounts:
         return "1=0"
 
@@ -192,19 +188,13 @@ def has_permission(doc: Document, ptype: str, user: str | None = None) -> bool:
 
     user = user or frappe.session.user
 
-    if is_system_manager(user) or is_suite_admin(user):
+    if (is_system_manager(user) or is_suite_admin(user)) and doc.account not in outranked_accounts(user):
         return True
 
-    accounts = get_user_jmap_accounts(user)
-    if not accounts:
-        return False
-
-    return doc.account in accounts
+    return holds_account(doc.account, user)
 
 
 def on_doctype_update() -> None:
-    # Screening list is shared per account, so uniqueness is on (account, email) — one rule
-    # per address regardless of action.
     frappe.db.add_unique(
         "Screened Email Address",
         ["account", "email"],

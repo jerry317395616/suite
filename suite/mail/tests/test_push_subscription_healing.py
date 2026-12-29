@@ -19,6 +19,7 @@ from jmap.testing.fake import FakeJMAPServer
 
 from suite.mail.doctype.push_subscription import push_subscription
 from suite.mail.jmap import MailServerUnavailableError, SetResult, SuiteJMAPClient
+from suite.mail.utils import generate_uuid_style_hash
 from suite.utils.dt import get_utc_now
 
 USER = "user@example.test"
@@ -36,6 +37,9 @@ class EnsurePushSubscription(unittest.TestCase):
             mock.patch.object(push_subscription.frappe.utils, "get_url", return_value=url),
             mock.patch.object(push_subscription, "is_push_subscription_disabled", return_value=disabled),
             mock.patch.object(push_subscription, "get_site_device_client_id", return_value="site-device"),
+            mock.patch.object(
+                push_subscription, "get_tokenless_site_device_client_id", return_value="tokenless-device"
+            ),
             mock.patch.object(push_subscription, "_fetch_subscriptions", return_value=subscriptions) as fetch,
             mock.patch.object(push_subscription, "_set_subscriptions", return_value=SetResult()) as delete,
             mock.patch.object(push_subscription, "_create_push_subscription") as add,
@@ -73,6 +77,21 @@ class EnsurePushSubscription(unittest.TestCase):
 
         add.assert_called_once_with(USER, ignore_permissions=True)
         delete.assert_called_once_with(USER, destroy=["sub-old"], ignore_permissions=True)
+
+    def test_a_subscription_from_before_the_url_token_is_replaced(self):
+        add, _, delete = self._run(
+            [{"id": "sub-tokenless", "deviceClientId": "tokenless-device", "expires": None}]
+        )
+
+        add.assert_called_once_with(USER, ignore_permissions=True)
+        delete.assert_called_once_with(USER, destroy=["sub-tokenless"], ignore_permissions=True)
+
+    def test_subscriptions_from_before_the_url_token_are_told_apart_by_device_id(self):
+        site = frappe.local.site.replace(".", "-")
+        on_mail_servers = generate_uuid_style_hash(f"frappe-{site}-{USER}")
+
+        self.assertEqual(push_subscription.get_tokenless_site_device_client_id(USER), on_mail_servers)
+        self.assertNotEqual(push_subscription.get_site_device_client_id(USER), on_mail_servers)
 
     def test_expired_duplicate_is_deleted_even_when_live_exists(self):
         add, _, delete = self._run(
@@ -306,7 +325,6 @@ class RenewExpiringPushSubscriptions(unittest.TestCase):
             ]
         )
 
-        # Neither renewed nor deleted.
         set_subscriptions.assert_not_called()
         add.assert_not_called()
 
@@ -315,7 +333,6 @@ class RenewExpiringPushSubscriptions(unittest.TestCase):
             [{"id": "sub-old", "deviceClientId": "site-device", "expires": "2000-01-01T00:00:00Z"}]
         )
 
-        # The one set call is healing's deletion; no renewal follows it.
         set_subscriptions.assert_called_once_with(USER, destroy=["sub-old"], ignore_permissions=True)
         add.assert_called_once_with(USER, ignore_permissions=True)
 
@@ -483,12 +500,10 @@ class DeletePushSubscriptions(unittest.TestCase):
 
         self.assertIn("2 of 5 push subscription(s) were deleted", message)
         self.assertIn("mail server became unavailable", message)
-        # The set that went unanswered may have been applied.
         self.assertIn("Some of the rest may have been deleted as well", message)
 
     def test_a_server_that_turned_the_rest_away_leaves_no_doubt_about_them(self):
         def answer_then_limit(arguments: dict, server: FakeJMAPServer) -> dict:
-            # A rate limit: the request it answers was not run.
             server.intercept = lambda request: httpx.Response(429)
             return {"destroyed": arguments["destroy"]}
 
@@ -580,7 +595,6 @@ class GetJMAPClientForDisabledUser(unittest.TestCase):
 
         with (
             mock.patch.object(jmap.frappe, "get_cached_value", return_value=enabled),
-            # No User Settings: a call that gets past the enabled check fails here instead.
             mock.patch.object(jmap.frappe.db, "exists", return_value=None),
             self.assertRaises(frappe.ValidationError) as raised,
         ):
@@ -596,3 +610,21 @@ class GetJMAPClientForDisabledUser(unittest.TestCase):
 
     def test_allow_disabled_still_refuses_a_missing_user(self):
         self.assertIn("does not exist", self._run(enabled=None, allow_disabled=True))
+
+
+class FormatPushSubscription(unittest.TestCase):
+    """``format_push_subscription`` — the list can tell this site's own subscription from others."""
+
+    def _formatted(self, device_client_id: str) -> dict:
+        return push_subscription.format_push_subscription(
+            "user@example.test",
+            {"id": "s1", "deviceClientId": device_client_id, "expires": None, "types": None},
+        )
+
+    def test_this_sites_own_subscription_says_so(self):
+        own = push_subscription.get_site_device_client_id("user@example.test")
+
+        self.assertTrue(self._formatted(own)["this_site"])
+
+    def test_another_clients_subscription_does_not(self):
+        self.assertFalse(self._formatted("someone-else")["this_site"])

@@ -6,11 +6,8 @@ from frappe.exceptions import ValidationError
 from frappe.tests import IntegrationTestCase
 from frappe.tests.test_api import FrappeAPITestCase
 
-# On IntegrationTestCase, the doctype test records and all
-# link-field test record dependencies are recursively loaded
-# Use these module variables to add/remove to/from that list
-EXTRA_TEST_RECORD_DEPENDENCIES = []  # eg. ["User"]
-IGNORE_TEST_RECORD_DEPENDENCIES = []  # eg. ["User"]
+EXTRA_TEST_RECORD_DEPENDENCIES = []
+IGNORE_TEST_RECORD_DEPENDENCIES = []
 
 
 class IntegrationTestMeetRoom(IntegrationTestCase):
@@ -43,6 +40,29 @@ class IntegrationTestMeetRoom(IntegrationTestCase):
         frappe.set_user(owner)
         room.reload()
         self.assertNotIn(target, room.get_co_hosts())
+
+    def test_remove_member_requires_host_or_cohost_and_preserves_owner(self):
+        self.addCleanup(frappe.set_user, "Administrator")
+        frappe.set_user("Administrator")
+        owner = self._ensure_user("room-remove-owner@example.com", "Room Owner")
+        member = self._ensure_user("room-remove-member@example.com", "Room Member")
+        outsider = self._ensure_user("room-remove-outsider@example.com", "Room Outsider")
+        for email in (owner, member, outsider):
+            frappe.get_doc("User", email).add_roles("Suite User")
+
+        frappe.set_user(owner)
+        room = frappe.get_doc({"doctype": "Meet Room", "meeting_type": "restricted"}).insert()
+        room.add_user_to_table("members", member, save=True, ignore_permissions=True)
+
+        frappe.set_user(outsider)
+        with self.assertRaises(frappe.PermissionError):
+            room.remove_member(member)
+
+        frappe.set_user(owner)
+        self.assertFalse(room.remove_member(owner))
+        room.reload()
+        self.assertIn(owner, room.get_members())
+        self.assertIn(member, room.get_members())
 
     def test_member_cannot_change_room_settings(self):
         member = self._ensure_user("room-member@example.com", "Room Member")

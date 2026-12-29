@@ -1,9 +1,11 @@
-import fileSaver from 'file-saver'
 import {
   AlignmentType,
   BorderStyle,
+  convertInchesToTwip,
   Document,
   ExternalHyperlink,
+  HorizontalPositionAlign,
+  HorizontalPositionRelativeFrom,
   ImageRun,
   LevelFormat,
   Packer,
@@ -14,17 +16,17 @@ import {
   TableLayoutType,
   TableRow,
   TextRun,
-  WidthType,
-  convertInchesToTwip,
-  HorizontalPositionAlign,
-  HorizontalPositionRelativeFrom,
+  TextWrappingSide,
+  TextWrappingType,
+  VerticalAlign,
   VerticalPositionAlign,
   VerticalPositionRelativeFrom,
-  TextWrappingType,
-  TextWrappingSide,
-  VerticalAlign,
+  WidthType,
 } from 'docx'
+import fileSaver from 'file-saver'
+
 import { pxToTwips, toDocxLine } from '@/apps/writer/utils/typography'
+import { randomId } from '@/platform/random-id'
 
 const CELL_PADDING = 240
 const TABLE_SPACE_BEFORE = 200
@@ -34,15 +36,11 @@ const IMG_SPACE_AFTER = 240
 const HYPERLINK_COLOR = '0563C1'
 const CODE_FONT = 'Courier New'
 
-// A4/Letter-safe 1in margins on all sides; usable content area in twips/px.
 const PAGE_MARGIN_TWIPS = convertInchesToTwip(1)
 const PAGE_WIDTH_TWIPS = convertInchesToTwip(8.5)
 const CONTENT_WIDTH_TWIPS = PAGE_WIDTH_TWIPS - 2 * PAGE_MARGIN_TWIPS
-const CONTENT_WIDTH_PX = Math.floor(CONTENT_WIDTH_TWIPS / 15) // 1px = 15 twips
+const CONTENT_WIDTH_PX = Math.floor(CONTENT_WIDTH_TWIPS / 15)
 
-// Mirrors the app's named-color palette (frappe-ui
-// molecules/editor/extensions/shared/color-palette.ts) since the exporter
-// parses detached HTML with no stylesheet, so CSS vars never resolve.
 const COLOR_MAP = {
   'var(--prose-color-red)': 'DC2626',
   'var(--prose-color-orange)': 'EA580C',
@@ -60,7 +58,6 @@ const COLOR_MAP = {
   'var(--ink-gray-3)': 'C7C7C7',
 }
 
-// Table-cell / mark highlight fills (frappe-ui highlight palette, ~100 tint).
 const HIGHLIGHT_COLOR_MAP = {
   'var(--prose-highlight-red)': 'FECACA',
   'var(--prose-highlight-orange)': 'FED7AA',
@@ -110,11 +107,23 @@ const ALIGN_MAP = {
 
 const HEADING_SIZES = { h1: 40, h2: 36, h3: 32, h4: 28, h5: 26, h6: 24 }
 
-// Block-level tags a generic wrapper (tab/div/section from pasted or future
-// nodes) might contain; anything else is treated as an inline-only leaf.
 const BLOCK_TAGS = new Set([
-  'DIV', 'P', 'UL', 'OL', 'TABLE', 'BLOCKQUOTE', 'PRE',
-  'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'VIDEO', 'IFRAME',
+  'DIV',
+  'P',
+  'UL',
+  'OL',
+  'TABLE',
+  'BLOCKQUOTE',
+  'PRE',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'HR',
+  'VIDEO',
+  'IFRAME',
 ])
 
 export function cssColorToDocx(c) {
@@ -180,13 +189,29 @@ export function resolveHref(href) {
   }
 }
 
-async function dataFromUrl(url) {
-  const res = await fetch(url)
-  const buf = await res.arrayBuffer()
-  return new Uint8Array(buf)
+const IMAGE_SIGNATURES = [
+  ['png', [0x89, 0x50, 0x4e, 0x47]],
+  ['jpg', [0xff, 0xd8, 0xff]],
+  ['gif', [0x47, 0x49, 0x46, 0x38]],
+  ['bmp', [0x42, 0x4d]],
+]
+
+export function imageType(data) {
+  const match = IMAGE_SIGNATURES.find(([, signature]) =>
+    signature.every((byte, i) => data[i] === byte),
+  )
+  return match ? match[0] : null
 }
 
-/** Natural size from the img's width/height attrs, scaled down to fit maxWidthPx. */
+async function imageFromElement(img, ctx) {
+  const res = await ctx.fetchPicture(img)
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
+  const data = new Uint8Array(await res.arrayBuffer())
+  const type = imageType(data)
+  if (!type) throw new Error('Unsupported image format')
+  return { data, type }
+}
+
 export function fitImageSize(el, maxWidthPx) {
   let width = parseFloat(el.getAttribute('width') || '560')
   let height = parseFloat(el.getAttribute('height') || '315')
@@ -200,13 +225,6 @@ export function fitImageSize(el, maxWidthPx) {
   return { width, height }
 }
 
-/**
- * Every inline (text-level) node the editor can emit, turned into docx
- * ParagraphChild instances. Handles nested marks (bold/italic/color/etc.),
- * links (wrapped as ExternalHyperlink), inline code, highlights, and inline
- * images — all of which can appear inside a run of text, not just as direct
- * block children.
- */
 async function inlineToRuns(node, inherited = {}, ctx) {
   if (node.nodeType === Node.TEXT_NODE) {
     return [new TextRun({ ...inherited, text: node.nodeValue || '' })]
@@ -219,9 +237,9 @@ async function inlineToRuns(node, inherited = {}, ctx) {
     const src = node.getAttribute('src')
     if (!src) return []
     try {
-      const bytes = await dataFromUrl(src)
+      const image = await imageFromElement(node, ctx)
       const { width, height } = fitImageSize(node, ctx.contentWidthPx)
-      return [new ImageRun({ data: bytes, transformation: { width, height } })]
+      return [new ImageRun({ ...image, transformation: { width, height } })]
     } catch (e) {
       console.warn('Image fetch failed:', src, e)
       return []
@@ -309,8 +327,6 @@ async function inlineToRunsChildren(node, style, ctx) {
   return runs
 }
 
-// Mirror what the editor renders: spacing comes from the document settings, and
-// a paragraph's own inline style wins over them.
 export function paragraphSpacing(el, defaults) {
   const style = el?.style || {}
   return {
@@ -325,12 +341,6 @@ function emptyParagraph(ctx) {
   return new Paragraph({ children: [new TextRun({ text: '', font: ctx.defaultFont })] })
 }
 
-/**
- * A paragraph that consists of nothing but a single image gets the editor's
- * "block image" treatment (centered/aligned, or floated with text wrap);
- * anything else is built from inline runs (which may themselves contain
- * inline images, links, etc).
- */
 async function paragraphFromP(p, ctx, baseStyle = {}) {
   const solo =
     p.childNodes.length === 1 &&
@@ -363,7 +373,9 @@ async function headingFromHx(hx, ctx) {
   return new Paragraph({
     alignment: resolveAlignment(hx),
     spacing: { before: 240, after: 120 },
-    children: runs.length ? runs : [new TextRun({ text: '', bold: true, size, font: ctx.defaultFont })],
+    children: runs.length
+      ? runs
+      : [new TextRun({ text: '', bold: true, size, font: ctx.defaultFont })],
   })
 }
 
@@ -380,7 +392,10 @@ export function buildListLevels(reference, kind, defaultFont) {
   const levels = []
   for (let level = 0; level <= MAX_LIST_LEVEL; level++) {
     const indent = { left: 720 * (level + 1), hanging: 360 }
-    const style = { paragraph: { indent, spacing: { before: 0, after: 0 } }, run: { font: defaultFont, size: 28 } }
+    const style = {
+      paragraph: { indent, spacing: { before: 0, after: 0 } },
+      run: { font: defaultFont, size: 28 },
+    }
     if (kind === 'bullets') {
       levels.push({
         level,
@@ -391,48 +406,24 @@ export function buildListLevels(reference, kind, defaultFont) {
       })
     } else {
       const spec = ORDERED_LEVELS[level % ORDERED_LEVELS.length]
-      levels.push({ level, format: spec.format, text: spec.text, alignment: AlignmentType.LEFT, style })
+      levels.push({
+        level,
+        format: spec.format,
+        text: spec.text,
+        alignment: AlignmentType.LEFT,
+        style,
+      })
     }
   }
   return { reference, levels }
 }
 
-/**
- * A fresh, collision-free numbering reference name — no shared counter
- * needed. `crypto.randomUUID()` requires a secure context (HTTPS) and is
- * `undefined` on plain HTTP, which self-hosted instances commonly run on;
- * `crypto.getRandomValues()` has no such restriction and is the fallback.
- */
 function uniqueListRef(kind) {
   return `${kind}-${randomId()}`
 }
 
-export function randomId() {
-  // `typeof crypto` (not `crypto?.x`) is required here: optional chaining
-  // only guards a null/undefined *value*, not a wholly undeclared global —
-  // referencing the bare `crypto` identifier still throws a ReferenceError
-  // if it doesn't exist at all.
-  if (typeof crypto !== 'undefined') {
-    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
-    if (typeof crypto.getRandomValues === 'function') {
-      const bytes = crypto.getRandomValues(new Uint8Array(16))
-      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-    }
-  }
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`
-}
+export { randomId }
 
-/**
- * Each top-level <ul>/<ol> gets its own numbering reference (two separate
- * lists must not share a running counter), and nested <ul>/<ol> inside an
- * <li> recurse at the next indent level instead of collapsing into the
- * parent bullet's paragraph.
- *
- * Returns { paragraphs, numberingConfigs } rather than mutating ctx: the
- * numbering config for a list only exists where its <ul>/<ol> was found, so
- * it's returned alongside the paragraphs and merged by the caller instead of
- * being pushed into shared state mid-traversal.
- */
 async function processListNode(el, ctx, level = 0) {
   const tag = el.tagName.toLowerCase()
   const isTask = tag === 'ul' && el.getAttribute('data-type') === 'taskList'
@@ -565,8 +556,7 @@ async function paragraphsFromBlockquote(el, ctx) {
   return paras
 }
 
-/** <pre><code> content is one text blob with literal newlines — Word needs an explicit break per line. */
-function paragraphFromCodeBlock(el, ctx) {
+function paragraphFromCodeBlock(el, _ctx) {
   const codeEl = el.querySelector(':scope > code') || el
   const lines = (codeEl.textContent || '').split('\n')
   const runStyle = { font: CODE_FONT, size: 20, color: 'D4D4D4' }
@@ -588,7 +578,9 @@ function paragraphFromCodeBlock(el, ctx) {
 function dividerParagraph(ctx) {
   return new Paragraph({
     spacing: { before: 240, after: 240 },
-    border: { bottom: { style: BorderStyle.SINGLE, size: 6, color: COLOR_MAP['var(--outline-gray-2)'] } },
+    border: {
+      bottom: { style: BorderStyle.SINGLE, size: 6, color: COLOR_MAP['var(--outline-gray-2)'] },
+    },
     children: [new TextRun({ text: '', font: ctx.defaultFont })],
   })
 }
@@ -631,19 +623,36 @@ function blockForIframe(el, ctx) {
     children: [
       new ExternalHyperlink({
         link: href,
-        children: [new TextRun({ text: title, color: HYPERLINK_COLOR, underline: {}, font: ctx.defaultFont })],
+        children: [
+          new TextRun({
+            text: title,
+            color: HYPERLINK_COLOR,
+            underline: {},
+            font: ctx.defaultFont,
+          }),
+        ],
       }),
     ],
   })
 }
 
-/** Block-level (own-line) image: centered/aligned, or floated with text wrap. */
+function imageAlignment(el) {
+  return ALIGN_MAP[(el.getAttribute('data-align') || '').toLowerCase()] ?? AlignmentType.CENTER
+}
+
+async function blocksForFigure(img, caption, ctx) {
+  const image = await imageParagraph(img, ctx)
+  const text = new TextRun({ text: caption.textContent || '', font: ctx.defaultFont })
+  const captionParagraph = new Paragraph({ alignment: imageAlignment(img), children: [text] })
+  return image ? [image, captionParagraph] : [captionParagraph]
+}
+
 async function imageParagraph(el, ctx) {
   const src = el.getAttribute('src')
   if (!src) return null
-  let bytes
+  let image
   try {
-    bytes = await dataFromUrl(src)
+    image = await imageFromElement(el, ctx)
   } catch (e) {
     console.warn('Image fetch failed:', src, e)
     return null
@@ -664,12 +673,13 @@ async function imageParagraph(el, ctx) {
       spacing: { before: IMG_SPACE_BEFORE, after: IMG_SPACE_AFTER },
       children: [
         new ImageRun({
-          data: bytes,
+          ...image,
           transformation: { width, height },
           floating: {
             horizontalPosition: {
               relative: HorizontalPositionRelativeFrom.MARGIN,
-              align: floatAttr === 'left' ? HorizontalPositionAlign.LEFT : HorizontalPositionAlign.RIGHT,
+              align:
+                floatAttr === 'left' ? HorizontalPositionAlign.LEFT : HorizontalPositionAlign.RIGHT,
             },
             verticalPosition: {
               relative: VerticalPositionRelativeFrom.PARAGRAPH,
@@ -678,7 +688,12 @@ async function imageParagraph(el, ctx) {
             wrap: {
               type: TextWrappingType.SQUARE,
               side: TextWrappingSide.BOTH_SIDES,
-              margin: { top: CELL_PADDING, bottom: CELL_PADDING, left: CELL_PADDING, right: CELL_PADDING },
+              margin: {
+                top: CELL_PADDING,
+                bottom: CELL_PADDING,
+                left: CELL_PADDING,
+                right: CELL_PADDING,
+              },
             },
           },
         }),
@@ -686,18 +701,13 @@ async function imageParagraph(el, ctx) {
     })
   }
 
-  const alignAttr = (el.getAttribute('data-align') || 'center').toLowerCase()
-  const alignment =
-    alignAttr === 'left' ? AlignmentType.LEFT : alignAttr === 'right' ? AlignmentType.RIGHT : AlignmentType.CENTER
-
   return new Paragraph({
-    alignment,
+    alignment: imageAlignment(el),
     spacing: { before: IMG_SPACE_BEFORE, after: IMG_SPACE_AFTER },
-    children: [new ImageRun({ data: bytes, transformation: { width, height } })],
+    children: [new ImageRun({ ...image, transformation: { width, height } })],
   })
 }
 
-/** Multiple images grouped into a gallery: laid out as a borderless N-column grid. */
 async function blocksForImageGroup(el, ctx) {
   const cols = Math.min(6, Math.max(1, parseInt(el.getAttribute('data-columns') || '2', 10) || 2))
   const imgs = Array.from(el.querySelectorAll(':scope > img'))
@@ -721,12 +731,12 @@ async function blocksForImageGroup(el, ctx) {
       let children = [emptyParagraph(ctx)]
       if (src) {
         try {
-          const bytes = await dataFromUrl(src)
+          const image = await imageFromElement(img, ctx)
           const { width, height } = fitImageSize(img, cellWidthPx)
           children = [
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              children: [new ImageRun({ data: bytes, transformation: { width, height } })],
+              children: [new ImageRun({ ...image, transformation: { width, height } })],
             }),
           ]
         } catch (e) {
@@ -744,7 +754,11 @@ async function blocksForImageGroup(el, ctx) {
     }
     while (cells.length < cols) {
       cells.push(
-        new TableCell({ children: [emptyParagraph(ctx)], borders: noBorders, width: { size: cellDxa, type: WidthType.DXA } }),
+        new TableCell({
+          children: [emptyParagraph(ctx)],
+          borders: noBorders,
+          width: { size: cellDxa, type: WidthType.DXA },
+        }),
       )
     }
     rows.push(new TableRow({ children: cells }))
@@ -770,7 +784,6 @@ export function countCols(tr) {
   return c
 }
 
-/** Distributes column widths from the table's resized colwidth attrs when every column reports one, else splits evenly. */
 export function computeColumnWidths(trs, totalCols, tableWidthDxa) {
   const widthsPx = new Array(totalCols).fill(null)
   trs.forEach((tr) => {
@@ -800,29 +813,23 @@ export function computeColumnWidths(trs, totalCols, tableWidthDxa) {
   return new Array(totalCols).fill(colWidth)
 }
 
-/**
- * docx's Table constructor auto-inserts the vertical-merge continuation
- * cells for any cell declaring rowSpan, so we only need to emit the cells
- * that are actually present in the source HTML (rowspan-covered cells are
- * already absent from later rows there too) with their real colSpan/rowSpan.
- *
- * Returns { table, numberingConfigs }: a <ul>/<ol> inside a cell needs its
- * numbering config threaded up to the document level the same way a
- * top-level list's does (see `processListNode`), so it isn't dropped just
- * because it's nested inside a cell rather than a block.
- */
 async function tableFromTABLE(tbl, ctx) {
   const borderColor = COLOR_MAP['var(--outline-gray-2)']
   const headerFill = COLOR_MAP['var(--surface-gray-2)']
   const numberingConfigs = []
 
-  const trs = Array.from(tbl.querySelectorAll(':scope > thead > tr, :scope > tbody > tr, :scope > tr'))
+  const trs = Array.from(
+    tbl.querySelectorAll(':scope > thead > tr, :scope > tbody > tr, :scope > tr'),
+  )
   let totalCols = 0
   trs.forEach((tr) => (totalCols = Math.max(totalCols, countCols(tr))))
   if (!totalCols) totalCols = 1
 
   const columnWidths = computeColumnWidths(trs, totalCols, ctx.tableWidthDxa)
-  const cellCtx = { ...ctx, contentWidthPx: Math.max(40, Math.floor(ctx.tableWidthDxa / totalCols / 15) - 20) }
+  const cellCtx = {
+    ...ctx,
+    contentWidthPx: Math.max(40, Math.floor(ctx.tableWidthDxa / totalCols / 15) - 20),
+  }
 
   const borders = {
     top: { style: BorderStyle.SINGLE, size: 8, color: borderColor },
@@ -864,7 +871,12 @@ async function tableFromTABLE(tbl, ctx) {
         new TableCell({
           children: paras,
           borders,
-          margins: { top: CELL_PADDING, bottom: CELL_PADDING, left: CELL_PADDING, right: CELL_PADDING },
+          margins: {
+            top: CELL_PADDING,
+            bottom: CELL_PADDING,
+            left: CELL_PADDING,
+            right: CELL_PADDING,
+          },
           verticalAlign: VerticalAlign.CENTER,
           shading: bg ? { fill: bg } : isHeader ? { fill: headerFill } : undefined,
           columnSpan: colSpan > 1 ? colSpan : undefined,
@@ -885,20 +897,6 @@ async function tableFromTABLE(tbl, ctx) {
   return { table, numberingConfigs }
 }
 
-/**
- * Recursively turns a node list into docx block children. Handles a stray
- * tab wrapper div (`<div data-tab-id>` — present when the editor emits a
- * single tab's content, e.g. the "current tab only" export) by unwrapping
- * it, plus image galleries, page breaks, dividers, and a generic-container
- * fallback so nothing silently collapses into one mangled paragraph.
- * Multi-tab heading/page-break separation is handled by the caller in
- * `downloadDocxFromHtml`, not here — see that function for why.
- *
- * Returns { blocks, numberingConfigs }: list numbering configs are
- * discovered only where a <ul>/<ol> is found, so each recursive call
- * returns its own and the caller merges them, rather than every call
- * reaching into a shared, mutated collection.
- */
 async function blocksFromNodes(nodeList, ctx) {
   const out = []
   const numberingConfigs = []
@@ -913,6 +911,9 @@ async function blocksFromNodes(nodeList, ctx) {
       numberingConfigs.push(...nested.numberingConfigs)
     } else if (tag === 'div' && el.getAttribute('data-type') === 'image-group') {
       out.push(...(await blocksForImageGroup(el, ctx)))
+    } else if (el.matches('figure:has(> img):has(> figcaption)')) {
+      const [img, caption] = ['img', 'figcaption'].map((name) => el.querySelector(name))
+      out.push(...(await blocksForFigure(img, caption, ctx)))
     } else if (tag === 'div' && el.hasAttribute('data-page-break')) {
       out.push(new Paragraph({ children: [new PageBreak()] }))
     } else if (tag === 'p') {
@@ -956,7 +957,14 @@ async function blocksFromNodes(nodeList, ctx) {
   return { blocks: out, numberingConfigs }
 }
 
-export async function downloadDocxFromHtml(html, filename, settings = {}) {
+const fetchBySrc = (img) => fetch(img.getAttribute('src'))
+
+export async function downloadDocxFromHtml(
+  html,
+  filename,
+  settings = {},
+  fetchPicture = fetchBySrc,
+) {
   const fontSetting = settings?.font_family || settings?.fontFamily
 
   const fontMap = {
@@ -997,12 +1005,9 @@ export async function downloadDocxFromHtml(html, filename, settings = {}) {
     defaultSpacing,
     tableWidthDxa: CONTENT_WIDTH_TWIPS,
     contentWidthPx: CONTENT_WIDTH_PX,
+    fetchPicture,
   }
 
-  // Exporting every tab: build each tab's heading + content as one unit, in
-  // an explicit indexed loop, then concatenate in order. This — rather than
-  // a shared counter mutated mid-recursion — is what keeps tab numbering and
-  // page-break placement correct regardless of traversal order.
   let children
   let numberingConfigs
   if (topTabs.length > 1) {
@@ -1014,7 +1019,12 @@ export async function downloadDocxFromHtml(html, filename, settings = {}) {
           pageBreakBefore: index > 0,
           spacing: { before: 0, after: 200 },
           children: [
-            new TextRun({ text: tab.getAttribute('data-tab-label') || 'Untitled', bold: true, size: 40, font: defaultFont }),
+            new TextRun({
+              text: tab.getAttribute('data-tab-label') || 'Untitled',
+              bold: true,
+              size: 40,
+              font: defaultFont,
+            }),
           ],
         }),
       )

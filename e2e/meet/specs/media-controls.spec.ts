@@ -1,9 +1,10 @@
 import { test, expect, joinHostAndGuest } from "../fixtures/test";
-import { meetHost, meetHostName } from "../helpers/auth";
+import { meetHostName } from "../helpers/auth";
 import {
 	expectRemoteVideoReceiving,
 	expectVideoReceiving,
 } from "../helpers/media";
+import { startScreenShare, stopScreenShare } from "../helpers/screenShare";
 
 test.describe("Media controls", () => {
 	test("camera and microphone toggles are reflected remotely", async ({
@@ -22,10 +23,12 @@ test.describe("Media controls", () => {
 		);
 		await expectRemoteVideoReceiving(guest.page, meetHostName);
 
-		await hostPage.getByRole("button", { name: /Toggle Video/ }).click();
-		await hostPage.getByRole("button", { name: /Toggle Audio/ }).click();
+		await hostPage.getByRole("button", { name: /Toggle video/ }).click();
+		await hostPage.getByRole("button", { name: /Toggle audio/ }).click();
 
-		const hostTile = guest.page.getByTestId(`participant-tile-${meetHost.email}`);
+		const hostTile = guest.page.locator("[data-testid^='participant-tile-']", {
+			hasText: meetHostName,
+		});
 		await expect(hostTile).toBeVisible();
 		await expect(hostTile).toHaveAttribute("data-audio-enabled", "false");
 		await expect(hostTile).toHaveAttribute("data-video-enabled", "false");
@@ -46,7 +49,7 @@ test.describe("Media controls", () => {
 			`Guest Screen ${test.info().parallelIndex}`,
 		);
 
-		await hostPage.getByRole("button", { name: "Toggle Screen Share" }).click();
+		await startScreenShare(hostPage);
 
 		await expect(guest.page.locator("[data-tile-id^='screenshare-']")).toHaveCount(1);
 		await expect(guest.page.getByText(`${meetHostName}'s screen`)).toBeVisible();
@@ -54,7 +57,7 @@ test.describe("Media controls", () => {
 			guest.page.locator("[data-tile-id^='screenshare-'] video").first(),
 		);
 
-		await hostPage.getByRole("button", { name: "Toggle Screen Share" }).click();
+		await stopScreenShare(hostPage);
 
 		await expect(guest.page.locator("[data-tile-id^='screenshare-']")).toHaveCount(0);
 		await expect(guest.page.getByText(`${meetHostName}'s screen`)).toHaveCount(0);

@@ -1,268 +1,188 @@
 <template>
-	<div
-		class="flex min-h-0 flex-1 flex-col overflow-y-auto bg-surface-base"
-	>
-		<div
-			class="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-8 p-5 text-ink-gray-8 lg:flex-row lg:items-center lg:gap-10 lg:px-6 lg:py-8"
-		>
-			<!-- Video preview remains bounded so the camera-off state does not dominate. -->
-			<div class="flex min-w-0 flex-1 items-center justify-center lg:flex-[2]">
-				<div
-					class="relative aspect-video w-full overflow-hidden rounded-7 bg-black shadow-xl lg:aspect-[3/2]"
-				>
-					<ParticipantTile
-						class="h-full w-full"
-						:participant="previewParticipant"
-						:isLocal="true"
-						:isVideoEnabled="isCameraOn"
-						:isAudioEnabled="isMicOn"
-						:audioStream="mediaStream"
-						:videoRef="previewVideoRef"
-						:showPinButton="false"
-						:showReaction="false"
-						:showRaisedHand="false"
-						:showAudioState="isMicOn"
-						:showNetworkState="false"
-						:tileBackgroundClass="'bg-black'"
-						:avatarBackgroundClass="'bg-surface-gray-3'"
-					/>
+  <div class="flex min-h-0 flex-1 flex-col overflow-y-auto bg-surface-base">
+    <div
+      class="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-8 p-5 text-ink-gray-8 lg:flex-row lg:items-center lg:gap-10 lg:px-6 lg:py-8"
+    >
+      <div class="flex min-w-0 flex-1 items-center justify-center lg:flex-[2]">
+        <div
+          class="relative aspect-video w-full overflow-hidden rounded-7 bg-black shadow-xl lg:aspect-[3/2]"
+        >
+          <ParticipantTile
+            class="h-full w-full"
+            :participant="previewParticipant"
+            :is-local="true"
+            :is-video-enabled="isCameraOn && Boolean(mediaStream?.getVideoTracks().length)"
+            :is-audio-enabled="isMicOn"
+            :audio-stream="mediaStream"
+            :video-ref="previewVideoRef"
+            :show-pin-button="false"
+            :show-reaction="false"
+            :show-raised-hand="false"
+            :show-audio-state="isMicOn"
+            :show-network-state="false"
+            :tile-background-class="'bg-black'"
+            :avatar-background-class="'bg-surface-gray-3'"
+          />
 
-					<PreviewToolbar
-						:meetingId="meetingId"
-						:isMicOn="isMicOn"
-						:isCameraOn="isCameraOn"
-						:cameraPermissionGranted="cameraPermissionGranted"
-						:microphonePermissionGranted="microphonePermissionGranted"
-						@toggle-microphone="$emit('toggle-microphone')"
-						@toggle-camera="$emit('toggle-camera')"
-						@device-changed="$emit('device-changed', $event)"
-					/>
-				</div>
-			</div>
+          <PreviewToolbar
+            :meeting-id="meetingId"
+            :is-mic-on="isMicOn"
+            :is-camera-on="isCameraOn"
+            :camera-permission-granted="cameraPermissionGranted"
+            :microphone-permission-granted="microphonePermissionGranted"
+            @toggle-microphone="$emit('toggle-microphone')"
+            @toggle-camera="$emit('toggle-camera')"
+            @device-changed="$emit('device-changed', $event)"
+          />
+        </div>
+      </div>
 
-			<!-- Join details -->
-			<div class="flex w-full items-center lg:w-[24rem] lg:shrink-0">
-				<div class="flex w-full flex-col">
-					<p
-						v-if="props.meetingTitle"
-						class="mb-3 truncate text-base-medium text-ink-gray-7"
-					>
-						{{ props.meetingTitle }}
-					</p>
+      <div class="flex w-full items-center lg:w-[24rem] lg:shrink-0">
+        <div class="flex w-full flex-col">
+          <p v-if="props.meetingTitle" class="mb-3 truncate text-base-medium text-ink-gray-7">
+            {{ props.meetingTitle }}
+          </p>
 
-					<h2 class="mb-7 text-3xl-semibold text-ink-gray-9">
-						Ready to join?
-					</h2>
+          <h2 class="mb-7 text-3xl-semibold text-ink-gray-9">{{ __('Ready to join?') }}</h2>
 
-					<AvatarGroup
-						v-if="!isGuest"
-						:participants="[...participants]"
-						:error="presenceError"
-						:loading="!hasFetchedParticipants"
-						:maxDisplayed="2"
-						:showText="true"
-						alignment="left"
-					/>
+          <p v-if="!isGuest && isCurrentUserPresent" class="text-base text-ink-gray-7">
+            {{ __("You're in this meeting on another device") }}
+          </p>
+          <AvatarGroup
+            v-if="
+              !isGuest &&
+              props.previewParticipants !== undefined &&
+              (!isCurrentUserPresent || otherParticipants.length)
+            "
+            :participants="otherParticipants"
+            :max-displayed="2"
+            :show-text="true"
+            alignment="left"
+          />
+          <div
+            v-else-if="!isGuest && props.previewParticipants === undefined"
+            class="min-h-[4.5rem]"
+          />
 
-					<div
-						v-if="terminalGuestSession"
-						class="mt-7 rounded-6 border border-outline-gray-2 bg-surface-gray-1 p-4"
-					>
-						<p class="text-sm text-ink-gray-7">You can’t join this meeting.</p>
-					</div>
+          <form class="mt-7 space-y-3" @submit.prevent="handleJoin">
+            <FormControl
+              v-if="isGuest"
+              ref="guestNameInputRef"
+              v-model="guestName"
+              type="text"
+              :label="__('Your name')"
+              :placeholder="__('John Doe')"
+              :maxlength="50"
+              autocomplete="off"
+            />
 
-					<form v-else class="mt-7 space-y-3" @submit.prevent="handleJoin">
-						<FormControl
-							v-if="isGuest"
-							ref="guestNameInputRef"
-							v-model="guestName"
-							type="text"
-							label="Your name"
-							placeholder="John Doe"
-							:maxlength="50"
-							autocomplete="off"
-						/>
-
-						<Button
-							v-if="!presenceError"
-							type="submit"
-							variant="solid"
-							size="lg"
-							:loading="isConnecting || joinGuestAPI.loading"
-							:disabled="isGuest && !guestName.trim()"
-							class="w-full"
-						>
-							<template #prefix>
-								<lucide-video class="h-5 w-5" />
-							</template>
-							{{ isCurrentUserPresent ? "Switch here" : "Join Meeting" }}
-						</Button>
-					</form>
-				</div>
-			</div>
-		</div>
-	</div>
+            <Button
+              type="submit"
+              variant="solid"
+              size="lg"
+              :disabled="isGuest && !guestName.trim()"
+              class="w-full"
+            >
+              <template #prefix>
+                <span class="lucide-video h-5 w-5" aria-hidden="true" />
+              </template>
+              {{ __('Join meeting') }}
+            </Button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
 </template>
 
 <script setup lang="ts">
-import { Button, FormControl, toast, useCall } from "frappe-ui";
-import { computed, nextTick, onMounted, ref, watch } from "vue";
-import AvatarGroup from "../components/AvatarGroup.vue";
-import ParticipantTile from "../components/ParticipantTile.vue";
-import PreviewToolbar from "../components/PreviewToolbar.vue";
-import { useMeetingPreviewPresence } from "../composables/useMeetingPreviewPresence";
-import {
-	clearRetryableGuestSession,
-	readActiveGuestSession,
-	readGuestSession,
-	type StoredGuestSession,
-} from "../composables/useConnectionState";
-import { session } from "@/boot/session";
-import { getErrorMessage } from "../utils/error";
-import { getInitials } from "../utils/text";
-import type { JoinPayload } from "../types";
-import { submit } from "../utils/request";
-import type { Participant } from "../utils/media/ParticipantManager";
+import { Button, FormControl } from 'frappe-ui'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+
+import { useSession } from '@/platform/session'
+import { translate as __ } from '@/platform/translation'
+
+import AvatarGroup from '../components/AvatarGroup.vue'
+import ParticipantTile from '../components/ParticipantTile.vue'
+import PreviewToolbar from '../components/PreviewToolbar.vue'
+import type { Participant, ParticipantPreview } from '../types'
+import { getInitials } from '../utils/text'
+
 interface VideoElement {
-	$el?:
-		| HTMLElement
-		| { querySelector: (sel: string) => HTMLInputElement | null };
+  $el?: HTMLElement | { querySelector: (sel: string) => HTMLInputElement | null }
 }
 
 const props = defineProps<{
-	meetingId: string;
-	meetingTitle?: string;
-	isCameraOn?: boolean;
-	isMicOn?: boolean;
-	mediaStream?: MediaStream | null;
-	cameraPermissionGranted?: boolean;
-	microphonePermissionGranted?: boolean;
-	isConnecting?: boolean;
-	userInitials?: string;
-	userAvatar?: string;
-	currentUserName?: string;
-	guestAuthToken?: string | null;
-	isWaitingForApproval?: boolean;
-	setLocalVideoRef?: ((el: HTMLVideoElement | null) => void) | null;
-}>();
+  meetingId: string
+  previewParticipants?: ParticipantPreview[]
+  meetingTitle?: string
+  isCameraOn?: boolean
+  isMicOn?: boolean
+  mediaStream?: MediaStream | null
+  cameraPermissionGranted?: boolean
+  microphonePermissionGranted?: boolean
+  currentUserName?: string
+  setLocalVideoRef?: ((el: HTMLVideoElement | null) => void) | null
+}>()
 
 const emit = defineEmits<{
-	"toggle-microphone": [];
-	"toggle-camera": [];
-	"join-from-preview": [switchHere: boolean];
-	"device-changed": [event: unknown];
-	"guest-join-complete": [data: { guestName: string; joinResult: JoinPayload }];
-}>();
+  'toggle-microphone': []
+  'toggle-camera': []
+  'join-from-preview': []
+  'device-changed': [event: unknown]
+  'request-guest-join': [guestName: string]
+}>()
 
-const guestName = ref("");
-const terminalGuestSession = ref<StoredGuestSession | null>(null);
+const session = useSession()
+const guestName = ref('')
 
 onMounted(() => {
-	const guestSession = readGuestSession(props.meetingId);
-	const savedGuestName = guestSession?.guestName;
-	if (savedGuestName && !session.isLoggedIn) {
-		guestName.value = savedGuestName;
-	}
-	if (guestSession?.status === "rejected" || guestSession?.status === "expired") {
-		clearRetryableGuestSession(props.meetingId);
-	} else if (guestSession?.status === "banned") {
-		terminalGuestSession.value = guestSession;
-	}
-});
-const guestNameInputRef = ref<VideoElement | null>(null);
+  if (props.currentUserName && isGuest.value) guestName.value = props.currentUserName
+})
+const guestNameInputRef = ref<VideoElement | null>(null)
 
-const joinGuestAPI = useCall({
-	url: "/api/v2/method/suite.meet.api.meeting.join_meeting_as_guest",
-	method: "POST",
-	immediate: false,
-	params: () => {
-		const guestSession = readActiveGuestSession(props.meetingId);
-		return {
-			meeting_id: props.meetingId,
-			guest_name: guestName.value.trim(),
-			...(guestSession && {
-				guest_id: guestSession.guestId,
-				guest_session_token: guestSession.guestSessionToken,
-			}),
-		};
-	},
-});
-
-const isGuest = computed(() => !session.isLoggedIn);
+const isGuest = computed(() => session.status.value !== 'authenticated')
 
 const previewName = computed(() => {
-	if (isGuest.value && guestName.value.trim()) {
-		return guestName.value.trim();
-	}
-	return props.currentUserName || props.userInitials || "You";
-});
+  if (isGuest.value) {
+    return guestName.value.trim() || __('You')
+  }
+  return props.currentUserName || __('You')
+})
 
 const previewParticipant = computed<Participant>(() => ({
-	user_id: "preview-local-user",
-	user_name: previewName.value,
-	avatar: props.userAvatar || null,
-	initials: getInitials(previewName.value),
-	audio_enabled: props.isMicOn,
-	video_enabled: props.isCameraOn,
-}));
+  user_id: 'preview-local-user',
+  user_name: previewName.value,
+  avatar: null,
+  initials: getInitials(previewName.value),
+  audio_enabled: props.isMicOn,
+  video_enabled: props.isCameraOn,
+}))
 
 const previewVideoRef = (el: unknown) => {
-	props.setLocalVideoRef?.(el as HTMLVideoElement | null);
-};
+  props.setLocalVideoRef?.(el instanceof HTMLVideoElement ? el : null)
+}
 
-const {
-	participants,
-	isCurrentUserPresent,
-	error: presenceError,
-	hasFetchedParticipants,
-} = useMeetingPreviewPresence(props.meetingId);
+const otherParticipants = computed(() =>
+  (props.previewParticipants ?? []).filter(
+    (participant) => participant.user_id !== session.user.value?.id,
+  ),
+)
+const isCurrentUserPresent = computed(
+  () => otherParticipants.value.length < (props.previewParticipants ?? []).length,
+)
 
 watch(guestNameInputRef, (inputRef) => {
-	if (inputRef) {
-		nextTick(() => {
-			const input = inputRef.$el?.querySelector("input");
-			input?.focus();
-		});
-	}
-});
+  if (inputRef) {
+    nextTick(() => {
+      const input = inputRef.$el?.querySelector('input')
+      input?.focus()
+    })
+  }
+})
 
-const handleJoin = async () => {
-	if (presenceError.value) {
-		return;
-	}
-
-	if (joinGuestAPI.loading || props.isConnecting) {
-		return;
-	}
-
-	if (isGuest.value) {
-		const storedSession = readGuestSession(props.meetingId);
-		if (storedSession?.status === "rejected" || storedSession?.status === "expired") {
-			clearRetryableGuestSession(props.meetingId);
-		} else if (storedSession?.status === "banned") {
-			terminalGuestSession.value = storedSession;
-			toast.error("You can’t join this meeting.");
-			return;
-		}
-		if (!guestName.value.trim()) {
-			return;
-		}
-
-		try {
-			const result = await submit<JoinPayload>(joinGuestAPI);
-
-			emit("guest-join-complete", {
-				guestName: guestName.value.trim(),
-				joinResult: result,
-			});
-		} catch (error) {
-			console.error("Failed to join as guest:", error);
-			const errorMessage =
-				getErrorMessage(error) || "Failed to join meeting as guest.";
-			toast.error(errorMessage);
-		}
-	} else {
-		emit("join-from-preview", isCurrentUserPresent.value);
-	}
-};
+const handleJoin = () => {
+  if (isGuest.value) emit('request-guest-join', guestName.value.trim())
+  else emit('join-from-preview')
+}
 </script>

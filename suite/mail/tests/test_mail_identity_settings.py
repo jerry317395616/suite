@@ -52,21 +52,17 @@ class TestMailIdentitySettings(StalwartIntegrationTestCase):
             )
             rows = {i["id"]: i for i in get_identities(self.account)}
             self.assertIn("Kind regards", rows[identity_id]["html_signature"] or "")
-            # The text form is the same signature, not a one-line trace of it: JMAP carries
-            # both and a client renders whichever part it shows.
             self.assertEqual(
                 rows[identity_id]["text_signature"],
                 "Kind regards\nAlex\nour team page <https://example.com/team>",
             )
 
-            # The settings UI keys its Delete button on this flag and deletes by document name.
             self.assertTrue(rows[identity_id]["may_delete"])
             bulk_delete([rows[identity_id]["name"]])
             self.assertNotIn(identity_id, [i["id"] for i in get_identities(self.account)])
 
     def test_participant_identities(self):
         with self.set_user(self.member.email):
-            # A default participant identity for the primary address exists after account setup.
             rows = get_participant_identities(self.account)
             default = next(i for i in rows if i["email"] == self.member.email)
 
@@ -74,7 +70,6 @@ class TestMailIdentitySettings(StalwartIntegrationTestCase):
             rows = {i["id"]: i for i in get_participant_identities(self.account)}
             self.assertEqual(rows[default["id"]]["_name"], "Renamed Cal Persona")
 
-            # A calendar address can carry only one participant identity.
             self.assertRaisesRegex(
                 frappe.ValidationError,
                 "already in use",
@@ -85,12 +80,12 @@ class TestMailIdentitySettings(StalwartIntegrationTestCase):
             )
 
     def test_delete_participant_identity(self):
+        self.require_mailroom()
         from suite.mail.api.admin import add_member_email
         from suite.mail.doctype.participant_identity.participant_identity import (
             delete_participant_identities,
         )
 
-        # Adding an alias makes the server create a participant identity for it automatically.
         alias = f"{unique_name('alias')}@{self.domain}"
         add_member_email(self.member.email, alias)
 
@@ -117,20 +112,31 @@ class TestMailIdentitySettings(StalwartIntegrationTestCase):
             vacation = get_vacation_response(self.account)
             self.assertTrue(vacation["enabled"])
             self.assertEqual(vacation["subject"], "Out of office")
-            # Derived from the HTML rather than taken from the caller, and keeping its shape:
-            # an auto-reply is read as plain text by whoever gets it.
             self.assertEqual(vacation["text_body"], "Back next week.\nAsk ops@example.com if urgent.")
 
-            # Turning vacation off reactivates the previously active (automation) script.
-            update_vacation_response(self.account, enabled=0)
-            self.assertFalse(get_vacation_response(self.account)["enabled"])
-
             from suite.mail.api.sieve import get_sieve_scripts
+            from suite.mail.doctype.sieve_script.sieve_script import SieveScript
 
             scripts = {s["_name"]: s for s in get_sieve_scripts(self.account)}
             self.assertTrue(scripts[AUTOMATION_SCRIPT_NAME]["active"])
+            (automation,) = SieveScript._get_sieve_scripts(
+                self.account, [scripts[AUTOMATION_SCRIPT_NAME]["id"]], download_content=True
+            )
+            self.assertIn('vacation :subject "Out of office"', automation["content"])
 
-        # From/to validation.
+            update_vacation_response(self.account, enabled=0)
+            self.assertFalse(get_vacation_response(self.account)["enabled"])
+
+            (automation,) = SieveScript._get_sieve_scripts(
+                self.account, [scripts[AUTOMATION_SCRIPT_NAME]["id"]], download_content=True
+            )
+            self.assertNotIn("vacation :", automation["content"])
+
+        with self.set_user(self.member.email):
+            self.assertIn(self.account, frappe.get_list("Vacation Response", pluck="name"))
+        with self.set_user(self.create_member().email):
+            self.assertNotIn(self.account, frappe.get_list("Vacation Response", pluck="name"))
+
         with self.set_user(self.member.email):
             self.assertRaisesRegex(
                 frappe.ValidationError,
@@ -171,5 +177,4 @@ class TestMailIdentitySettings(StalwartIntegrationTestCase):
             settings.clear_jmap_session()
             self.assertRaises(frappe.PermissionError, settings.show_app_password)
 
-        # Only the Administrator may reveal the app password.
         self.assertTrue(settings.show_app_password())

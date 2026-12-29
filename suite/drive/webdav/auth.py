@@ -17,17 +17,20 @@ import hmac
 import secrets
 
 import frappe
-from frappe.auth import MAX_PASSWORD_SIZE, LoginAttemptTracker
-from frappe.utils import cint
+from frappe.auth import LoginAttemptTracker, validate_ip_address
+from frappe.utils import cint, get_user_by_email
 from frappe.utils.password import check_password, get_decrypted_password, passlibctx
 from werkzeug.wrappers import Request
 
 from suite.drive.webdav.errors import AuthRequired, Forbidden
 
+try:
+    from frappe.utils.password import MAX_PASSWORD_SIZE
+except ImportError:
+    from frappe.auth import MAX_PASSWORD_SIZE
+
 REALM = "Frappe Drive"
 CRED_CACHE_TTL = 600
-# WebDAV lockout counters live in their own key space so a brute force against
-# /dav cannot lock a user out of the web UI (frappe's login shares one hash)
 LOCKOUT_KEY_NS = "webdav:"
 
 
@@ -35,8 +38,6 @@ def authenticate(request: Request) -> str:
     """Return the canonical user for this request's Basic credentials, or raise 401/403."""
     credentials = _parse_basic(request.headers.get("Authorization"))
     if not credentials:
-        # Windows always probes unauthenticated first: challenge without
-        # touching the login-attempt tracker, or normal connects lock accounts.
         raise _challenge("Authentication required.")
 
     user, password = credentials
@@ -52,19 +53,20 @@ def authenticate(request: Request) -> str:
 
     api_user = _api_key_user(user)
     if api_user is not None:
-        # API credentials are their own factor: the 2FA and
-        # disable_user_pass_login gates below govern password logins only
         if _api_secret_valid(api_user.name, password) and cint(api_user.enabled):
+            _validate_ip_policy(api_user.name)
             for tracker in trackers:
                 tracker.add_success_attempt()
             return api_user.name
-        # a matching key with a wrong secret (or a disabled account) must be
-        # indistinguishable from any other bad credential
         _record_failure(trackers)
         raise _challenge("Incorrect user or password.")
 
     if frappe.get_system_settings("disable_user_pass_login"):
         raise Forbidden("Password login is disabled on this site, so WebDAV is unavailable.")
+
+    from suite import mail
+
+    user = mail.resolve_business_user(user) or get_user_by_email(user) or user
 
     canonical = _verify_cached(user, password)
     verified_now = False
@@ -72,9 +74,6 @@ def authenticate(request: Request) -> str:
         try:
             canonical = check_password(user, password, delete_tracker_cache=False)
         except frappe.AuthenticationError:
-            # wrong password, unknown user and passwordless (social-login) user
-            # are indistinguishable on purpose — including by timing: check_password
-            # skips the slow hash when no stored hash exists, so equalize it here
             if not _stored_hash_fingerprint(user):
                 _equalize_hash_timing(password)
             _record_failure(trackers)
@@ -82,28 +81,29 @@ def authenticate(request: Request) -> str:
             raise _challenge("Incorrect user or password.") from None
         verified_now = True
 
-    # Policy checks run on every request, never cached. A blocked account
-    # (disabled, or 2FA which WebDAV clients cannot perform) must return the
-    # SAME generic challenge as a wrong password: a distinguishable reply would
-    # confirm the password is correct — a credential oracle the block cannot
-    # otherwise leak.
     if not cint(frappe.db.get_value("User", canonical, "enabled")):
         _record_failure(trackers)
         _delete_cache(user)
         raise _challenge("Incorrect user or password.")
 
     if _requires_two_factor(canonical):
-        # correct password, but not a tracker failure (would lock a real user
-        # whose client is merely mis-pointed at WebDAV)
         _delete_cache(user)
         raise _challenge("Incorrect user or password.")
 
-    # only cache credentials that are actually allowed to authenticate
+    _validate_ip_policy(canonical)
+
     if verified_now:
         _store_cache(user, password, canonical)
     for tracker in trackers:
         tracker.add_success_attempt()
     return canonical
+
+
+def _validate_ip_policy(user: str) -> None:
+    try:
+        validate_ip_address(user)
+    except frappe.AuthenticationError:
+        raise _challenge("Incorrect user or password.") from None
 
 
 def _parse_basic(header: str | None) -> tuple[str, str] | None:
@@ -114,7 +114,7 @@ def _parse_basic(header: str | None) -> tuple[str, str] | None:
         return None
     try:
         raw = base64.b64decode(token.strip())
-    except (binascii.Error, ValueError):
+    except binascii.Error, ValueError:
         return None
     try:
         decoded = raw.decode("utf-8")
@@ -136,10 +136,9 @@ def _challenge(message: str) -> AuthRequired:
 def _requires_two_factor(user: str) -> bool:
     from frappe.twofactor import should_run_2fa
 
-    return bool(should_run_2fa(user))
+    from suite.suite_core.security import webdav_password_blocked
 
-
-# --- api_key:api_secret (generated from the WebDAV settings panel) ---
+    return bool(should_run_2fa(user)) or webdav_password_blocked(user)
 
 
 def _api_key_user(api_key: str) -> frappe._dict | None:
@@ -156,12 +155,7 @@ def _api_secret_valid(user: str, presented: str) -> bool:
     return bool(stored) and hmac.compare_digest(presented.encode(), stored.encode())
 
 
-# --- login-attempt tracking (its own key space; see LOCKOUT_KEY_NS) ---
-
-
 def _trackers(user: str) -> list[LoginAttemptTracker]:
-    # the DB resolves user names case-insensitively, so case variants of one
-    # account must share a counter (the credential cache lowercases the same way)
     keys = [LOCKOUT_KEY_NS + user.lower()]
     if request_ip := getattr(frappe.local, "request_ip", None):
         keys.append(LOCKOUT_KEY_NS + request_ip)
@@ -191,9 +185,6 @@ def _lock_interval() -> int:
     return cint(frappe.get_system_settings("allow_login_after_fail")) or 60
 
 
-# --- timing equalization (see the authenticate() failure path) ---
-# A passlib hash of a throwaway secret, computed once, so the no-stored-hash
-# failure path can spend the same verify time as a wrong-password path.
 _DUMMY_HASH: str | None = None
 
 
@@ -207,13 +198,6 @@ def _equalize_hash_timing(password: str) -> None:
         pass
 
 
-# --- credential cache (skip passlib on the hot path) ---
-# HMAC-SHA256 with a fresh 128-bit salt per entry: the cache exists to remove
-# the slow hash, and the short TTL bounds exposure if Redis itself is owned.
-# Entries are bound to a fingerprint of the stored password hash, so a password
-# change invalidates them immediately (one indexed __Auth read per hit).
-
-
 def _cache_key(user: str) -> str:
     return f"webdav_cred:{user.lower()}"
 
@@ -225,20 +209,17 @@ def _verify_cached(user: str, password: str) -> str | None:
     try:
         salt_hex, digest_hex, fingerprint, canonical = payload.split(":", 3)
         digest = hmac.new(bytes.fromhex(salt_hex), password.encode("utf-8"), hashlib.sha256)
-    except (ValueError, AttributeError):
+    except ValueError, AttributeError:
         return None
     if not hmac.compare_digest(digest.hexdigest(), digest_hex):
         return None
     if fingerprint != _stored_hash_fingerprint(canonical):
-        # password changed since the entry was stored
         _delete_cache(user)
         return None
     return canonical
 
 
 def _store_cache(user: str, password: str, canonical: str) -> None:
-    # fingerprint by the User row's real name — the submitted casing can miss
-    # on a case-sensitive __Auth lookup
     fingerprint = _stored_hash_fingerprint(canonical)
     if not fingerprint:
         return

@@ -103,7 +103,7 @@ def _get_total_cache_key(account: str) -> str:
     return f"{account}:participant_identities:total"
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_delete(names: JSONList[str]) -> None:
     """Deletes participant identities for the given list of names."""
 
@@ -118,7 +118,7 @@ def bulk_delete(names: JSONList[str]) -> None:
     frappe.msgprint(_("Participant Identities deleted successfully."), alert=True)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_participant_identity(account: str, name: str, email: str, default: bool = False) -> str:
     """Adds a participant identity for the given account and returns the identity ID."""
 
@@ -167,7 +167,7 @@ def get_participant_identity(account: str, id: str) -> dict:
     )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_participant_identity(account: str, id: str, name: str, email: str, default: bool = False) -> None:
     """Updates an existing participant identity with the given parameters."""
 
@@ -190,7 +190,7 @@ def update_participant_identity(account: str, id: str, name: str, email: str, de
         frappe.throw(_(format_set_error(response.not_updated.get(id))), title=title)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def delete_participant_identities(account: str, ids: list[str]) -> None:
     """Deletes participant identities for the specified account and ID(s)."""
 
@@ -222,8 +222,6 @@ def fetch_participant_identities(account: str, page: int = 1, limit: int = 10) -
         h = b.calendars.participant_identity.get()
 
     if h.error:
-        # A listing the server refuses is an empty one, not a failed page. It says nothing of how
-        # many identities there are, so the cached total is left as the last listing set it.
         return []
 
     identities = [i.to_wire() for i in h.result.items]

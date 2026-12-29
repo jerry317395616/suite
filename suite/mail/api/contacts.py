@@ -6,7 +6,7 @@ import frappe
 from suite.mail.api.utils import get_avatar_url
 from suite.mail.doctype.address_book.address_book import fetch_address_books
 from suite.mail.doctype.contact_card.contact_card import bulk_add_contact_cards, fetch_contact_cards
-from suite.mail.doctype.user_account.user_account import get_user_for_jmap_account
+from suite.mail.doctype.user_account.user_account import get_user_for_jmap_account, holds_account
 from suite.mail.jmap import get_default_address_book_id
 from suite.mail.store import Entity, get_data_store
 
@@ -40,16 +40,19 @@ def sanitize_filter(filter: dict | None) -> dict | None:
 
 
 @frappe.whitelist()
-def get_contact_cards(account: str, filter: dict | None = None, limit: int = 50) -> list[dict]:
-    """Returns the contact cards for the given account."""
-
+def get_contact_cards(account: str, filter: dict | None = None, limit: int = 50, start: int = 0) -> dict:
+    """Returns an offset page of contact summaries and the total match count."""
     filter = sanitize_filter(filter)
-
-    if not (contact_cards := fetch_contact_cards(account, filter, 0, limit)[0]):
-        return []
-
+    cards, total = fetch_contact_cards(account, filter, max(start, 0), max(1, min(limit, 500)))
     fields = ["id", "full_name", "kind", "emails"]
-    return [{f: d[f].capitalize() if f == "kind" and d[f] else d[f] for f in fields} for d in contact_cards]
+    rows = [
+        {
+            field: card[field].capitalize() if field == "kind" and card[field] else card[field]
+            for field in fields
+        }
+        for card in cards
+    ]
+    return {"rows": rows, "total": total}
 
 
 @frappe.whitelist()
@@ -57,7 +60,7 @@ def get_contacts(account: str, filter: dict | None = None, limit: int = 50) -> l
     """Returns the emails contacts for the given account."""
 
     contacts = []
-    contact_cards = get_contact_cards(account, filter, limit)
+    contact_cards = get_contact_cards(account, filter, limit)["rows"]
 
     for card in contact_cards:
         if emails := card.get("emails"):
@@ -73,7 +76,9 @@ def get_contacts(account: str, filter: dict | None = None, limit: int = 50) -> l
 def get_contacts_from_cache(account: str, limit: int = 1000) -> list[dict]:
     """Returns all contact cards for the given account from the cache."""
 
-    get_user_for_jmap_account(account, raise_exception=True)
+    user = get_user_for_jmap_account(account, raise_exception=True)
+    if not holds_account(account, user):
+        return []
 
     store = get_data_store(account)
     data = store.scan(Entity.CONTACT_CARD, prefix="", limit=limit)
@@ -100,9 +105,9 @@ def enrich_contacts_with_user_images(contacts: list[dict]) -> list[dict]:
     user_image_map = {}
     if unique_emails:
         user_data = frappe.get_all(
-            "User", filters={"name": ["in", list(unique_emails)]}, fields=["name", "user_image"]
+            "User", filters={"email": ["in", list(unique_emails)]}, fields=["email", "user_image"]
         )
-        user_image_map = {u.name: u.user_image for u in user_data if u.user_image}
+        user_image_map = {u.email: u.user_image for u in user_data if u.user_image}
 
     for contact in contacts:
         email = contact.get("email")

@@ -1,13 +1,30 @@
-"""An in-memory Suite Cloud for tests: the site API methods the mail app calls, nothing more.
+"""An in-memory Suite Cloud and Mailroom for tests: the methods the mail app calls, nothing more.
 
-Objects are keyed by address like the real service; ``call`` dispatches ``module.method`` names
-exactly as the client sends them, so the code under test runs unchanged.
+Objects are keyed by address like the real services; ``call`` dispatches ``module.method`` names
+exactly as the clients send them, so the code under test runs unchanged. The two share one state
+but answer only their own methods, so a call sent to the wrong one fails.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 import frappe
+
+SERVICE_APIS = {"suite_cloud": ("tenant", "email"), "mailroom": ("tenant", "mail")}
+
+
+class FakeService:
+    """One service as its client sees it."""
+
+    base_url = "https://cloud.example.test"
+    tenant = "acme.frappe.test"
+
+    def __init__(self, fake: FakeSuiteCloud, service: str) -> None:
+        self.fake = fake
+        self.service = service
+
+    def call(self, method: str, **params):
+        return self.fake.call(self.service, method, **params)
 
 
 class FakeSuiteCloud:
@@ -19,19 +36,19 @@ class FakeSuiteCloud:
         self.dmarc_reports: dict[str, dict] = {}
         self.tls_reports: dict[str, dict] = {}
         self.passwords: dict[str, str] = {}
-        self.emails: list[dict] = []  # what Suite Cloud was asked to send
+        self.emails: list[dict] = []
         self.calls: list[tuple[str, dict]] = []
+        self.default_disk_quota_gb = 0
 
-    # --- dispatch ---------------------------------------------------------------------------
-
-    def call(self, method: str, **params):
-        """``tenant.<call>``, ``email.<call>`` or ``mail.<resource>.<call>``, as the real client
-        addresses them."""
+    def call(self, service: str, method: str, **params):
+        """``tenant.<call>`` of either service, ``email.<call>`` of Suite Cloud or
+        ``mail.<resource>.<call>`` of Mailroom, as the real clients address them."""
 
         self.calls.append((method, params))
         api, _, name = method.partition(".")
-        assert api in ("tenant", "email", "mail"), method
-        handler = getattr(self, name.replace(".", "__"))
+        assert api in SERVICE_APIS[service], f"{service} has no {method}"
+        prefix = f"{service}_tenant__" if api == "tenant" else ""
+        handler = getattr(self, prefix + name.replace(".", "__"))
         return handler(**params)
 
     def send_email(self, email_type: str, recipient: str, params: dict, request_key: str) -> dict:
@@ -43,29 +60,51 @@ class FakeSuiteCloud:
     site_title = "Acme"
     site_contact = "ops@acme.test"
 
-    def update_tenant_profile(self, title=None, contact_email=None) -> dict:
+    def suite_cloud_tenant__update_tenant_profile(self, title=None, contact_email=None) -> dict:
         if title is not None:
             self.site_title = title.strip() or "acme.frappe.test"
         if contact_email is not None:
             self.site_contact = contact_email.strip().lower() or None
-        return self.ping()
+        return self.suite_cloud_tenant__ping()
 
-    def ping(self) -> dict:
+    def suite_cloud_tenant__ping(self) -> dict:
         return {
             "tenant": "acme.frappe.test",
             "title": self.site_title,
             "status": "Active",
             "enabled": True,
-            "cluster": "mail.c1.example.test",
-            "mail_hostname": "mail.c1.example.test",
-            "jmap_url": "https://mail.c1.example.test",
             "contact_email": self.site_contact,
+            "allowed_ips": [],
+            "has_mail": True,
+            "limits": {"max_disk_gb": 100},
+            "usage": {"emails_sent": len(self.emails)},
+        }
+
+    def suite_cloud_tenant__get_mail_settings(self) -> dict:
+        return {
+            "mailroom_url": "https://mailroom.example.test",
+            "mail_tenant": "mt-acme",
+            "mail_tenant_secret": "mail-secret",
+            "jmap_url": "https://mail.c1.example.test",
+        }
+
+    def mailroom_tenant__ping(self) -> dict:
+        return {
+            "tenant": "mt-acme",
+            "cluster": "mail.c1.example.test",
+            "status": "Active",
+            "title": "The mail tenant",
+            "contact_email": None,
+            "enabled": True,
+            "allowed_ips": [],
+            "jmap_url": "https://mail.c1.example.test",
+            "mail_hostname": "mail.c1.example.test",
             "limits": {
                 "max_domains": 10,
                 "max_accounts": 500,
                 "max_groups": 50,
                 "max_mailing_lists": 50,
-                "max_disk_gb": 100,
+                "max_disk_gb": 60,
             },
             "usage": {
                 "domains": len(self.domains),
@@ -78,10 +117,8 @@ class FakeSuiteCloud:
             },
         }
 
-    # --- DMARC reports ---------------------------------------------------------------------
-
     def add_dmarc_report(self, domain: str, reporter: str = "google.com", records=None, **fields) -> dict:
-        """A stored report the way Suite Cloud lists one; records default to one pass and one fail."""
+        """A stored report the way Mailroom lists one; records default to one pass and one fail."""
 
         records = records or [
             {"source_ip": "203.0.113.5", "count": 3, "disposition": "none", "dkim": "pass", "spf": "pass"},
@@ -182,12 +219,10 @@ class FakeSuiteCloud:
             ],
         }
 
-    # --- TLS reports -----------------------------------------------------------------------
-
     def add_tls_report(
         self, domain: str, reporter: str = "Google Inc.", policies=None, failures=None, **fields
     ):
-        """A stored report the way Suite Cloud lists one; by default an MTA-STS policy with 8
+        """A stored report the way Mailroom lists one; by default an MTA-STS policy with 8
         good sessions and 2 failed ones, one with an expired certificate and one without STARTTLS."""
 
         policies = policies or [
@@ -282,8 +317,6 @@ class FakeSuiteCloud:
             "failures": sorted(by_type.values(), key=lambda e: -e["failed"]),
         }
 
-    # --- domains ---------------------------------------------------------------------------
-
     def domains__list_domains(self) -> list[dict]:
         return [self._domain(d, with_records=False) for d in sorted(self.domains)]
 
@@ -315,7 +348,7 @@ class FakeSuiteCloud:
         if "enabled" in changes:
             d["enabled"] = int(bool(changes.pop("enabled")))
             if not d["enabled"]:
-                d["is_verified"] = 0  # Suite Cloud drops verification with the domain
+                d["is_verified"] = 0
         if "catch_all_address" in changes:
             changes["catch_all_address"] = changes["catch_all_address"] or None
         for flag in ("sub_addressing", "allow_relaying"):
@@ -392,8 +425,6 @@ class FakeSuiteCloud:
             ]
         return payload
 
-    # --- accounts ---------------------------------------------------------------------------
-
     def accounts__list_accounts(self, domain=None, search=None, start=0, limit=50) -> dict:
         emails = self._matching(self.accounts, search, ("email", "display_name"))
         return {"items": [self._account(e) for e in emails[start : start + limit]], "total": len(emails)}
@@ -423,7 +454,7 @@ class FakeSuiteCloud:
     def accounts__create_account(
         self,
         email,
-        password,
+        password=None,
         display_name=None,
         aliases=None,
         groups=None,
@@ -432,6 +463,7 @@ class FakeSuiteCloud:
         locale=None,
         time_zone=None,
         disable_receiving=None,
+        description=None,
         **_,
     ) -> dict:
         self._require_active_domain(email)
@@ -443,20 +475,25 @@ class FakeSuiteCloud:
             "email": email,
             "enabled": 1,
             "disable_receiving": bool(disable_receiving),
+            "description": description,
             "display_name": display_name,
-            "disk_quota_gb": disk_quota_gb or 0,
+            "disk_quota_gb": self._disk_quota_gb(disk_quota_gb),
             "used_disk_bytes": 0,
             "locale": locale or "en-US",
             "time_zone": time_zone,
             "aliases": [{"email": a, "enabled": True, "description": None} for a in aliases or []],
             "groups": list(groups or []),
         }
-        self.passwords[email] = password
+        if password:
+            self.passwords[email] = password
         for group in groups or []:
             self._require(self.groups, group)["members"].append(email)
         for mailing_list in mailing_lists or []:
             self._require(self.lists, mailing_list)["recipients"][email] = True
-        return {**self._account(email), "app_password": f"apppassword-{email}"}
+        return self._account(email)
+
+    def _disk_quota_gb(self, named: float | None) -> float:
+        return self.default_disk_quota_gb if named is None else named
 
     def accounts__update_account(self, email, **changes) -> dict:
         self._require(self.accounts, email).update({k: v for k, v in changes.items() if v is not None})
@@ -469,6 +506,47 @@ class FakeSuiteCloud:
     def accounts__set_password(self, email, password) -> None:
         self._require(self.accounts, email)
         self.passwords[email] = password
+
+    def accounts__list_app_passwords(self, email) -> dict:
+        return {"items": [dict(row) for row in self._credentials(email, "app_password")]}
+
+    def accounts__create_app_password(self, email, description="Suite", expires_at=None, **_) -> dict:
+        return self._add_credential(email, "app_password", description, expires_at)
+
+    def accounts__delete_app_password(self, email, id) -> None:
+        self._remove_credential(email, "app_password", id)
+
+    def accounts__list_api_keys(self, email) -> dict:
+        return {"items": [dict(row) for row in self._credentials(email, "api_key")]}
+
+    def accounts__create_api_key(self, email, description, expires_at=None, **_) -> dict:
+        return self._add_credential(email, "api_key", description, expires_at)
+
+    def accounts__delete_api_key(self, email, id) -> None:
+        self._remove_credential(email, "api_key", id)
+
+    def _credentials(self, email: str, kind: str) -> list[dict]:
+        self._require(self.accounts, email)
+        return self.__dict__.setdefault("credentials", {}).setdefault((email, kind), [])
+
+    def _add_credential(self, email: str, kind: str, description: str, expires_at=None) -> dict:
+        self.__dict__["credentials_made"] = self.__dict__.get("credentials_made", 0) + 1
+        made = self.__dict__["credentials_made"]
+        row = {
+            "id": f"{kind}-{made}",
+            "description": description,
+            "created_at": f"2026-12-01T00:00:{made % 60:02d}Z",
+            "expires_at": expires_at,
+            "allowed_ips": [],
+        }
+        self._credentials(email, kind).append(row)
+        return {**row, "secret": f"secret-{kind}-{made}"}
+
+    def _remove_credential(self, email: str, kind: str, credential_id: str) -> None:
+        rows = self._credentials(email, kind)
+        if not any(row["id"] == credential_id for row in rows):
+            frappe.throw(f"{credential_id} was not found.", frappe.DoesNotExistError)
+        rows[:] = [row for row in rows if row["id"] != credential_id]
 
     def accounts__set_aliases(self, email, aliases=None) -> dict:
         self._require(self.accounts, email)["aliases"] = self._alias_rows(aliases)
@@ -498,8 +576,6 @@ class FakeSuiteCloud:
             "mailing_lists": sorted(n for n, ml in self.lists.items() if addresses & set(ml["recipients"])),
             "created_at": "2026-09-08 10:00:00",
         }
-
-    # --- groups ---------------------------------------------------------------------------------
 
     def groups__list_groups(self, search=None, start=0, limit=100) -> dict:
         emails = self._matching(self.groups, search, ("email", "description"))
@@ -532,7 +608,7 @@ class FakeSuiteCloud:
             "disable_receiving": bool(disable_receiving),
             "aliases": self._alias_rows(aliases),
             "members": list(members or []),
-            "disk_quota_gb": disk_quota_gb or 0,
+            "disk_quota_gb": self._disk_quota_gb(disk_quota_gb),
             "used_disk_bytes": 0,
         }
         for member in members or []:
@@ -568,8 +644,6 @@ class FakeSuiteCloud:
             "members": sorted(g["members"]),
             "created_at": "2026-09-08 10:00:00",
         }
-
-    # --- mailing lists ---------------------------------------------------------------------------
 
     def mailing_lists__list_mailing_lists(self, search=None, start=0, limit=100) -> dict:
         emails = self._matching(self.lists, search, ("email", "description"))
@@ -659,15 +733,11 @@ class FakeSuiteCloud:
             "created_at": "2026-09-08 10:00:00",
         }
 
-    # --- meta ----------------------------------------------------------------------------------------
-
     def meta__get_account_options(self) -> dict:
         return {
             "locales": [{"value": "en-US", "label": "en-US · English"}],
             "time_zones": [{"value": "Asia/Kolkata", "label": "Asia/Kolkata"}],
         }
-
-    # --- helpers ----------------------------------------------------------------------------------
 
     def _require_active_domain(self, email: str) -> None:
         """Suite Cloud creates objects only on a domain that is enabled and verified."""
@@ -734,23 +804,20 @@ class FakeSuiteCloud:
 
 @contextmanager
 def fake_suite_cloud(fake: FakeSuiteCloud | None = None):
-    """Routes every Suite Cloud call made by the mail app to ``fake``; yields it."""
+    """Routes every Suite Cloud and Mailroom call made by the mail app to ``fake``; yields it."""
+
+    from suite.mail import account_lifecycle, credentials, directory, health, mailroom, storage, suite_cloud
+    from suite.mail.api import admin
+    from suite.mail.doctype.user_settings.user_settings import UserSettings
 
     fake = fake or FakeSuiteCloud()
-    targets = (
-        "suite.mail.suite_cloud.get_client",
-        "suite.mail.directory.get_client",
-        "suite.mail.api.admin.get_client",
-    )
-    patches = [patch(target, return_value=fake) for target in targets]
-    # User Settings checks the app password against the JMAP server on save; there is none here.
-    patches.append(
-        patch("suite.mail.doctype.user_settings.user_settings.UserSettings.validate_jmap_settings")
-    )
-    for p in patches:
-        p.start()
-    try:
+    cloud_client = FakeService(fake, "suite_cloud")
+    mailroom_client = FakeService(fake, "mailroom")
+    with ExitStack() as stack:
+        for module in (suite_cloud, health):
+            stack.enter_context(patch.object(module, "get_client", return_value=cloud_client))
+        stack.enter_context(patch.object(suite_cloud, "build_client", return_value=cloud_client))
+        for module in (mailroom, directory, admin, account_lifecycle, storage, credentials):
+            stack.enter_context(patch.object(module, "get_client", return_value=mailroom_client))
+        stack.enter_context(patch.object(UserSettings, "validate_jmap_settings"))
         yield fake
-    finally:
-        for p in patches:
-            p.stop()

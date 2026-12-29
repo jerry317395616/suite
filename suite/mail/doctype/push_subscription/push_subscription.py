@@ -2,16 +2,20 @@
 # For license information, please see license.txt
 
 import base64
+import hashlib
+import hmac
 import json
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
 from uuid import uuid7
 
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, today
+from frappe.utils import cint, get_user_display_id, today
 from frappe.utils.file_lock import LockTimeoutError
+from frappe.utils.password import get_encryption_key
 from frappe.utils.synchronization import filelock
 from jmap import MethodError
 from jmap.models.push import CalendarAlert, PushVerification, StateChange
@@ -29,13 +33,14 @@ from suite.mail.jmap import (
 from suite.mail.utils import generate_uuid_style_hash, log_mail_error
 from suite.mail.utils.dt import normalize_utc_z
 from suite.mail.utils.user import get_jmap_configured_users, is_jmap_configured
+from suite.suite_core.account_state import is_mail_locked
 from suite.utils import enqueue_job, parse_filters
 from suite.utils.dt import get_utc_now, parse_iso_datetime
 from suite.utils.user import is_system_manager
 from suite.utils.validation import JSONList
 
-# Renew push subscriptions that expire within this many days of the scheduled run.
 RENEW_THRESHOLD_DAYS = 3
+PUSH_URL_TOKEN_CONTEXT = b"suite-mail-push-url"
 
 
 class PushSubscription(Document):
@@ -116,7 +121,7 @@ class PushSubscription(Document):
         if self.url and not self.url.startswith("https://"):
             frappe.throw(_("The URL must start with 'https://'."))
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def renew(self) -> None:
         """Renews the push subscription subscription."""
 
@@ -176,7 +181,7 @@ def is_push_subscription_disabled(user: str, raise_exception: bool = False) -> b
     if disabled and raise_exception:
         frappe.throw(
             _("Push subscriptions are disabled for user {0} in their User Settings.").format(
-                frappe.bold(user)
+                frappe.bold(get_user_display_id(user))
             ),
             title=_("Push Subscriptions Disabled"),
         )
@@ -184,7 +189,7 @@ def is_push_subscription_disabled(user: str, raise_exception: bool = False) -> b
     return disabled
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_delete(names: JSONList[str]) -> None:
     """Deletes multiple push subscriptions given their names."""
 
@@ -203,8 +208,15 @@ def get_site_device_client_id(user: str) -> str:
     """Returns this site's deterministic device client id for the user.
 
     Deterministic so the site's own subscription on the mail server can be recognized
-    (and healed) without storing anything locally.
+    (and healed) without storing anything locally. It changed when the push URL began to carry
+    a token, so healing can tell an old subscription from a current one.
     """
+
+    return generate_uuid_style_hash(f"frappe-{frappe.local.site.replace('.', '-')}-{user}-url-token")
+
+
+def get_tokenless_site_device_client_id(user: str) -> str:
+    """The site's device client id from before the push URL carried a token."""
 
     return generate_uuid_style_hash(f"frappe-{frappe.local.site.replace('.', '-')}-{user}")
 
@@ -218,11 +230,14 @@ def ensure_push_subscription(user: str) -> None:
     a plain lookup. A per-user lock serializes overlapping runs (login healing vs. the daily
     renewal job) so they cannot both observe the subscription as missing and create it twice;
     a run that cannot get the lock skips, since the holder is doing the same work.
+
+    Skipped while the provider holds the Mail account locked: the mail server refuses a locked
+    account's session, and the password change that lifts the lock queues this again.
     """
 
     if not frappe.utils.get_url().startswith("https://"):
         return
-    if is_push_subscription_disabled(user):
+    if is_push_subscription_disabled(user) or is_mail_locked(user):
         return
 
     try:
@@ -235,7 +250,8 @@ def ensure_push_subscription(user: str) -> None:
 def _heal_push_subscription(user: str, subscriptions: list[dict]) -> list[str]:
     """Healing core over an already-fetched subscription list; call under the per-user lock.
 
-    Deletes this site's expired subscriptions and, when duplicates exist, every live one
+    Deletes this site's expired subscriptions, those made before the push URL carried a token
+    (the endpoint ignores their pushes) and, when duplicates exist, every live one
     but the longest-lived (deletion is best-effort: dead weight the server purges eventually
     anyway, so a failure must not block the replacement). Creates a fresh subscription
     unless a live one remains. Returns the ids it deleted so a caller reusing
@@ -249,8 +265,14 @@ def _heal_push_subscription(user: str, subscriptions: list[dict]) -> list[str]:
     """
 
     device_client_id = get_site_device_client_id(user)
+    tokenless_device_client_id = get_tokenless_site_device_client_id(user)
     now = get_utc_now()
 
+    tokenless_ids = [
+        subscription["id"]
+        for subscription in subscriptions
+        if subscription.get("deviceClientId") == tokenless_device_client_id
+    ]
     live = []
     expired_ids = []
     for subscription in subscriptions:
@@ -262,14 +284,12 @@ def _heal_push_subscription(user: str, subscriptions: list[dict]) -> list[str]:
         else:
             expired_ids.append(subscription["id"])
 
-    # Converge on one live subscription: a duplicate (say a manual creation landing next
-    # to a healing run's) would otherwise ride the daily renewal forever.
     surplus_ids = []
     if len(live) > 1:
         live.sort(key=_subscription_longevity, reverse=True)
         surplus_ids = [subscription["id"] for subscription in live[1:]]
 
-    if delete_ids := expired_ids + surplus_ids:
+    if delete_ids := tokenless_ids + expired_ids + surplus_ids:
         with suppress(Exception):
             _set_subscriptions(user, destroy=delete_ids, ignore_permissions=True)
 
@@ -287,15 +307,21 @@ def _subscription_longevity(subscription: dict) -> datetime:
 
 
 def on_login(login_manager) -> None:
-    """Login hook: heal the user's push subscription in the background.
-
-    Enqueued so the JMAP round trips never sit in the login path, and deduplicated
-    per user so a burst of logins queues one job.
-    """
+    """Login hook: heal the user's push subscription in the background."""
 
     user = login_manager.user
     if user in ("Guest", "Administrator") or not is_jmap_configured(user):
         return
+
+    queue_push_subscription_healing(user)
+
+
+def queue_push_subscription_healing(user: str) -> None:
+    """Heal the user's push subscription in the background.
+
+    Enqueued so the JMAP round trips never sit in the caller's path, and deduplicated
+    per user so a burst of calls queues one job.
+    """
 
     enqueue_job(
         ensure_push_subscription,
@@ -307,7 +333,7 @@ def on_login(login_manager) -> None:
     )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_push_subscription(
     user: str,
     device_client_id: str | None = None,
@@ -354,13 +380,7 @@ def _add_push_subscription(
     )
 
     try:
-        # A healing run holds the lock for a couple of JMAP round trips; 10 seconds is
-        # generous. On timeout, surface a retryable message instead of the raw lock error
-        # (which advises deleting the lock file) after a 30 second modal hang.
         with filelock(f"ensure_push_subscription_{user}", timeout=10):
-            # Healing may have created the site's subscription while this request waited
-            # on the lock, or one may simply already exist: the default creation is
-            # idempotent and returns the live subscription instead of adding a duplicate.
             if is_site_default and (existing_id := _live_site_subscription_id(user, ignore_permissions)):
                 return existing_id
 
@@ -369,7 +389,7 @@ def _add_push_subscription(
         frappe.throw(
             _(
                 "Push subscriptions for {0} are currently being updated. Please try again in a few moments."
-            ).format(frappe.bold(user)),
+            ).format(frappe.bold(get_user_display_id(user))),
             title=_("Push Subscription Creation Error"),
         )
 
@@ -386,8 +406,6 @@ def _create_push_subscription(
 
     site_device_client_id = get_site_device_client_id(user)
     if not device_client_id:
-        # The deterministic site id marks the site's own subscription for healing; a custom
-        # creation must not wear it, or healing would prune one of the two as a duplicate.
         device_client_id = site_device_client_id if not url and not types else str(uuid7())
     elif device_client_id == site_device_client_id and (url or types):
         frappe.throw(
@@ -408,7 +426,8 @@ def _create_push_subscription(
                     "Cannot use the site URL {0} as the push endpoint because the site is not served over HTTPS."
                 ).format(frappe.bold(site_url))
             )
-        url = f"{site_url}/api/method/suite.mail.api.jmap.push_notification?user={user}"
+        query = urlencode({"user": user, "token": get_push_url_token(user)})
+        url = f"{site_url}/api/method/suite.mail.api.jmap.push_notification?{query}"
 
     types = types or None
 
@@ -417,7 +436,6 @@ def _create_push_subscription(
     creation = {
         "deviceClientId": device_client_id,
         "url": url,
-        # None values go out as null: null keys means no encryption, null types means all types.
         "keys": get_push_subscription_keys(),
         "types": types,
     }
@@ -466,7 +484,7 @@ def get_push_subscription(user: str, id: str, raise_exception: bool = True) -> d
     if raise_exception:
         frappe.throw(
             _("Push Subscription with ID {0} not found for user {1}.").format(
-                frappe.bold(id), frappe.bold(user)
+                frappe.bold(id), frappe.bold(get_user_display_id(user))
             ),
             title=_("Push Subscription Not Found"),
         )
@@ -492,7 +510,7 @@ def verify_push_subscription(user: str, id: str, verification_code: str) -> None
         frappe.throw(_(format_set_error(result.not_updated.get(id))), title=title)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def renew_push_subscription(user: str, id: str) -> None:
     """Renews a push subscription subscription for the given user and subscription ID."""
 
@@ -502,8 +520,6 @@ def renew_push_subscription(user: str, id: str) -> None:
 
     title = _("Push Subscription Renewal Error")
     try:
-        # A bare {"expires": null} renewal makes the server bump the subscription to its
-        # maximum lifetime.
         result = _set_subscriptions(user, update={id: {"expires": None}})
     except MethodError as e:
         frappe.throw(format_method_error(e), title=title)
@@ -520,7 +536,8 @@ def renew_expiring_push_subscriptions() -> None:
     expiring later are left untouched, and already-expired ones are skipped (renewal
     cannot revive them, and the server purges them). Users who disabled push
     subscriptions in their User
-    Settings are skipped. Users missing this site's subscription on the mail server get
+    Settings are skipped, and so are users whose Mail account the provider holds locked.
+    Users missing this site's subscription on the mail server get
     one created (self-healing — see ensure_push_subscription); healing and the expiry
     scan share a single fetch, and subscriptions healing deleted are not renewed.
     """
@@ -532,7 +549,7 @@ def renew_expiring_push_subscriptions() -> None:
     cutoff = now + timedelta(days=RENEW_THRESHOLD_DAYS)
 
     for user in get_jmap_configured_users():
-        if is_push_subscription_disabled(user):
+        if is_push_subscription_disabled(user) or is_mail_locked(user):
             continue
 
         try:
@@ -558,20 +575,19 @@ def renew_expiring_push_subscriptions() -> None:
                 errors = "<br>".join(f"{id}: {format_set_error(error)}" for id, error in not_updated.items())
                 log_mail_error(
                     _("Push Subscription Renewal Failed"),
-                    _("Failed to renew push subscriptions for user {0}:<br>{1}").format(user, errors),
+                    _("Failed to renew push subscriptions for user {0}:<br>{1}").format(
+                        get_user_display_id(user), errors
+                    ),
                 )
         except LockTimeoutError:
-            # Another process is healing this user right now; today's renewal scan can
-            # wait for tomorrow's run, the threshold leaves days of headroom.
             continue
-        except Exception as e:
+        except Exception:
             log_mail_error(
-                _("Push Subscription Renewal Failed"),
-                _("Failed to renew push subscriptions for user {0}: {1}").format(user, str(e)),
+                _("Failed to renew push subscriptions for user {0}").format(get_user_display_id(user))
             )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def delete_push_subscriptions(user: str, ids: list[str]) -> None:
     """Deletes push subscriptions for the given user and list of subscription IDs."""
 
@@ -580,7 +596,6 @@ def delete_push_subscriptions(user: str, ids: list[str]) -> None:
     try:
         result = _set_subscriptions(user, destroy=ids)
     except MethodError as e:
-        # The chunks before the refused one are applied: say what was deleted, not only what failed.
         applied = getattr(e, "applied", None) or SetResult()
         messages = [format_method_error(e), *_not_destroyed_messages(applied)]
         if applied.destroyed:
@@ -592,9 +607,6 @@ def delete_push_subscriptions(user: str, ids: list[str]) -> None:
             )
         frappe.throw("<br>".join(messages), title=_("Push Subscription Deletion Error"))
     except MailServerUnavailableError as e:
-        # An outage is the frontend's to report, which it does by this exception's type - unless
-        # chunks before it were applied: only a message of ours can say that, and whether the
-        # chunk the outage met may have been applied too.
         applied = getattr(e, "applied", None) or SetResult()
         if not (applied.destroyed or applied.not_destroyed):
             raise
@@ -625,12 +637,12 @@ def delete_site_push_subscriptions(user: str) -> None:
     disabled when this runs, so the client is opened with that allowed explicitly.
     """
 
-    device_client_id = get_site_device_client_id(user)
+    site_device_client_ids = (get_site_device_client_id(user), get_tokenless_site_device_client_id(user))
 
     ids = [
         subscription["id"]
         for subscription in _fetch_subscriptions(user, ignore_permissions=True, allow_disabled=True)
-        if subscription.get("deviceClientId") == device_client_id
+        if subscription.get("deviceClientId") in site_device_client_ids
     ]
     if ids:
         _raise_for_not_destroyed(
@@ -682,11 +694,24 @@ def format_push_subscription(user: str, push_subscription: dict) -> dict:
         "id": push_subscription["id"],
         "name": f"{user}|{push_subscription['id']}",
         "device_client_id": push_subscription["deviceClientId"],
+        "this_site": push_subscription["deviceClientId"]
+        in (get_site_device_client_id(user), get_tokenless_site_device_client_id(user)),
         "expires": expires,
         "types": json.dumps(types, indent=4),
         "creation": today(),
         "modified": today(),
     }
+
+
+def get_push_url_token(user: str) -> str:
+    """The secret the site's push URL carries for the user, so a push can prove the mail server sent it."""
+
+    key = hmac.new(get_encryption_key().encode(), PUSH_URL_TOKEN_CONTEXT, hashlib.sha256).digest()
+    return hmac.new(key, user.encode(), hashlib.sha256).hexdigest()
+
+
+def is_push_url_token_valid(user: str, token: str | None) -> bool:
+    return bool(token) and hmac.compare_digest(token.encode(), get_push_url_token(user).encode())
 
 
 def get_push_subscription_keys() -> dict | None:

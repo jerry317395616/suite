@@ -35,10 +35,15 @@ function createSocket(options = {}) {
 		on(event, handler) {
 			handlers.set(event, handler);
 		},
+		onAnyOutgoing(listener) {
+			socket.deliver = listener;
+		},
+		conn: { close: () => (socket.dropped = true) },
+		dropped: false,
 	};
 
 	registerHandlers(socket);
-	return { handlers, joinedRooms, leftRooms, requests };
+	return { socket, handlers, joinedRooms, leftRooms, requests };
 }
 
 const subscription = {
@@ -46,6 +51,20 @@ const subscription = {
 	meeting_id: "room-1",
 	guest_session_token: "private-proof",
 };
+
+test("a session that ends has the user's clients reconnect, once they were told", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { socket } = createSocket();
+
+	socket.deliver("list_update");
+	t.mock.timers.tick(1000);
+	assert.equal(socket.dropped, false);
+
+	socket.deliver("suite_session_ended");
+	assert.equal(socket.dropped, false);
+	t.mock.timers.tick(1000);
+	assert.equal(socket.dropped, true);
+});
 
 test("guest_subscribe validates structured proof before joining", async () => {
 	const fixture = createSocket();
@@ -68,6 +87,27 @@ test("guest_subscribe validates structured proof before joining", async () => {
 		new URLSearchParams(subscription).toString(),
 	);
 	assert.deepEqual(acknowledgement, { ok: true, status: "pending" });
+});
+
+test("guest handlers strip unexpected payload keys from validation requests", async () => {
+	const polluted = {
+		...subscription,
+		cmd: "logout",
+		extra: "injected",
+	};
+
+	for (const event of ["guest_subscribe", "guest_unsubscribe"]) {
+		const fixture = createSocket();
+		await fixture.handlers.get(event)(polluted, () => {});
+
+		assert.ok(fixture.requests.length >= 1);
+		for (const req of fixture.requests) {
+			const params = req.requestOptions.body;
+			assert.equal(params.toString(), new URLSearchParams(subscription).toString());
+			assert.equal(params.has("cmd"), false);
+			assert.equal(params.has("extra"), false);
+		}
+	}
 });
 
 test("guest_subscribe rejects missing proof", async () => {
@@ -172,7 +212,8 @@ test("guest_subscribe acknowledges malformed and legacy validation responses", a
 	assert.deepEqual(acknowledgement, { ok: false, error: "unauthorized" });
 });
 
-test("guest_subscribe catches request and JSON errors", async () => {
+test("guest_subscribe catches request and JSON errors and logs them", async (t) => {
+	const logged = t.mock.method(console, "error", () => {});
 	for (const options of [
 		{ requestError: new Error("offline") },
 		{ jsonError: new Error("bad json") },
@@ -186,6 +227,10 @@ test("guest_subscribe catches request and JSON errors", async () => {
 		assert.deepEqual(fixture.joinedRooms, []);
 		assert.deepEqual(acknowledgement, { ok: false, error: "validation_failed" });
 	}
+	assert.deepEqual(
+		logged.mock.calls.map((call) => call.arguments[1].message),
+		["offline", "bad json", "join failed"],
+	);
 });
 
 test("guest handlers ignore non-function and throwing acknowledgements", async () => {

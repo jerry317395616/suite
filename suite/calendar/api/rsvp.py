@@ -25,6 +25,7 @@ from frappe.utils import escape_html
 from jmap import MethodError
 
 from suite.calendar import jmap_events
+from suite.calendar.notices import mark_answered
 from suite.mail.doctype.user_account.user_account import get_user_for_jmap_account
 from suite.mail.jmap import (
     SuiteJMAPClient,
@@ -38,14 +39,12 @@ from suite.mail.jmap import (
 from suite.utils import log_error
 from suite.utils.dt import get_utc_now
 
-# response key -> (JSCalendar participationStatus, human label)
 RESPONSES: dict[str, tuple[str, str]] = {
     "accept": ("accepted", "Yes"),
     "tentative": ("tentative", "Maybe"),
     "decline": ("declined", "No"),
 }
 
-# JSCalendar participationStatus values a logged-in attendee can respond with (see record_rsvp).
 PARTICIPATION_RESPONSES = ("accepted", "tentative", "declined")
 
 
@@ -79,14 +78,26 @@ def resolve_rsvp(token: str) -> dict:
         return _result(False, _("Invalid Response"), _("This response link is not valid."))
 
     status = response[0]
+    event = None
 
     try:
         client = _guest_calendar_client(payload["a"])
-        result = jmap_events.set_participation_status(client, payload["e"], payload["u"], status)
-        if not result.not_updated:
-            _notify_organizer(payload, status)
-            _sync_participant_calendars(payload, status)
-        frappe.db.commit()
+        existing = _fetch_event(client, payload["e"])
+        current_status = (
+            ((existing.get("participants") or {}).get(payload["u"]) or {}).get("participationStatus")
+            if existing
+            else None
+        )
+        if current_status == status:
+            event = existing
+            not_updated = False
+        else:
+            result = jmap_events.set_participation_status(client, payload["e"], payload["u"], status)
+            not_updated = bool(result.not_updated)
+            if not not_updated:
+                _notify_organizer(payload, status)
+                _sync_participant_calendars(payload, status)
+            frappe.db.commit()
     except Exception:
         log_error("Calendar", title=_("Calendar RSVP failed"))
         return _result(
@@ -95,7 +106,7 @@ def resolve_rsvp(token: str) -> dict:
             _("We couldn't record your response. The event may no longer exist."),
         )
 
-    if result.not_updated:
+    if not_updated:
         return _result(
             False,
             _("Something Went Wrong"),
@@ -103,17 +114,14 @@ def resolve_rsvp(token: str) -> dict:
         )
 
     state, heading, sub = _confirmation_copy(payload["r"])
-    event = _fetch_event(client, payload["e"])
+    event = event or _fetch_event(client, payload["e"])
     return {
         "success": True,
         "state": state,
         "title": heading,
         "message": sub,
-        # The title is organizer-supplied and lands in the guest RSVP page, which frappe renders
-        # through a Jinja environment built without autoescaping - so escape it here rather than
-        # relying on the template.
         "event_title": escape_html((event or {}).get("title") or ""),
-        "event_when": _format_event_when(event) if event else "",
+        "event_when": escape_html(_format_event_when(event)) if event else "",
     }
 
 
@@ -129,7 +137,8 @@ def record_rsvp(account: str, event_id: str, response: str, recurrence_id: str |
     `recurrence_id` answers for one occurrence and leaves the rest as they were: the status
     lands as an override on that date, and the reply carries a RECURRENCE-ID so the organizer's
     calendar records it against the same occurrence. Without one the answer is the series',
-    which is what a one-off event always is.
+    which is what a one-off event always is. A `recurrence_id` on an event with no repeat rule
+    is refused: Stalwart takes it without an error and empties the event to the answer alone.
     """
 
     from suite.calendar.doctype.calendar_event.invitations import custom_event_invites_enabled
@@ -143,8 +152,9 @@ def record_rsvp(account: str, event_id: str, response: str, recurrence_id: str |
     if not copies:
         frappe.throw(_("Could not record your response. The event may no longer exist."))
 
-    # Participant keys are per-copy (each server generates its own), so locate the caller in this
-    # copy by address — any of the account's participant identities counts as "me".
+    if recurrence_id and not copies[0].get("recurrenceRule"):
+        frappe.throw(_("Only a repeating event can be answered for one date."))
+
     identity_emails = {identity["email"] for identity in get_participant_identities(account)}
 
     participant_uid = responder_email = None
@@ -178,6 +188,8 @@ def record_rsvp(account: str, event_id: str, response: str, recurrence_id: str |
     if result.not_updated:
         error = next(iter(result.not_updated.values()), None)
         frappe.throw(_("Could not record your response: {0}").format(format_set_error(error)))
+
+    mark_answered(frappe.session.user, account, event_id)
 
     if use_custom_reply:
         frappe.enqueue(
@@ -255,17 +267,10 @@ def sync_response_to_participant_calendars(
 
     for email in _participant_emails(event):
         try:
-            # Resolve the address through the mail server's account registry (JMAP Account
-            # _name is the principal address) rather than the User doctype: a participant
-            # address can be an alias or a group, where a User.email lookup could match the
-            # wrong local mailbox or none at all.
             participant_account = frappe.db.get_value("JMAP Account", {"_name": email})
             if not participant_account or participant_account == account:
                 continue
 
-            # The account may still be linked to a user who has since been disabled or
-            # deleted; their calendar is unreachable (get_jmap_client would refuse the
-            # user), so skip them instead of logging a failure for this best-effort sync.
             user = get_user_for_jmap_account(participant_account, ignore_permissions=True)
             if not user or not frappe.get_cached_value("User", user, "enabled"):
                 continue
@@ -279,8 +284,6 @@ def sync_response_to_participant_calendars(
             if not copies:
                 continue
 
-            # Participant keys are per-copy (each server generates its own), so locate the
-            # responder in this copy by address rather than by the organizer-side uid.
             responder_uid = _find_participant_uid(copies[0], participant_email)
             if not responder_uid:
                 continue
@@ -352,9 +355,9 @@ def _fetch_event(client: SuiteJMAPClient, event_id: str) -> dict | None:
 def _format_event_when(event: dict) -> str:
     """Compact event start for the confirmation card, e.g. 'Tue, 14 Jul · 10:00 AM (Asia/Kolkata)'."""
 
-    from suite.calendar.doctype.calendar_exchange.calendar_exchange import _parse_local_datetime
+    from suite.calendar.jscalendar import parse_local_datetime
 
-    start = _parse_local_datetime(event.get("start"), event.get("timeZone"))
+    start = parse_local_datetime(event.get("start"), event.get("timeZone"))
     if not start:
         return ""
 
@@ -366,8 +369,6 @@ def _format_event_when(event: dict) -> str:
     meridiem = "AM" if start.hour < 12 else "PM"
     when = f"{day} · {hour}:{start.minute:02d} {meridiem}"
 
-    # The guest has no session, so the time stays in the event's zone - but say which zone,
-    # or a reader elsewhere has no way to tell.
     if time_zone := event.get("timeZone"):
         when = f"{when} ({time_zone})"
 
@@ -424,11 +425,6 @@ def _verify(token: str) -> dict | None:
     except Exception:
         return None
 
-    # Every token must carry an expiry. Reject a missing one outright so a link can never replay
-    # indefinitely (older links minted without an expiry are invalidated by this too).
-    # Compare in real UTC. now_datetime() is naive in the *site* timezone, and .timestamp() on a
-    # naive value resolves it against the *OS* timezone - so when the two differ the expiry was off
-    # by their offset, cutting links short or leaving them valid past the intended window.
     expires_at = payload.get("x")
     if not expires_at or get_utc_now().timestamp() > expires_at:
         return None
@@ -437,8 +433,6 @@ def _verify(token: str) -> dict | None:
 
 
 def _secret() -> bytes:
-    # The site's encryption key is the only acceptable signing secret. Never fall back to a
-    # predictable value (site name) or an empty string — that would let anyone forge RSVP tokens.
     key = frappe.local.conf.get("encryption_key")
     if not key:
         frappe.throw(_("Site encryption key is not configured; cannot sign RSVP links."))

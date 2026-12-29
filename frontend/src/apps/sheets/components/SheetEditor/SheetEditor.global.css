@@ -1,0 +1,92 @@
+body:has(.sn-root) .dropdown-content,
+body:has(.sn-root) .dropdown-content [data-slot='content-body'],
+body:has(.sn-root) .menu-content,
+body:has(.sn-root) [data-reka-menu-content] {
+  max-height: var(--reka-popper-available-height);
+  overflow-y: auto;
+}
+@supports selector(::-webkit-scrollbar) {
+  body:has(.sn-root) .menu-content {
+    scrollbar-width: auto;
+  }
+}
+body:has(.sn-root) .menu-content::-webkit-scrollbar {
+  @apply w-1.5;
+}
+body:has(.sn-root) .menu-content::-webkit-scrollbar-button {
+  display: none;
+}
+body:has(.sn-root) .menu-content::-webkit-scrollbar-track {
+  background: transparent;
+}
+body:has(.sn-root) .menu-content::-webkit-scrollbar-thumb {
+  @apply rounded-1;
+  background: var(--surface-gray-4);
+}
+body:has(.dialog-overlay) .sn-pivot-highlight,
+body:has(.dialog-overlay) .sn-pivot-fab,
+body:has(.dialog-overlay) .sn-remote-cursor,
+body:has(.dialog-overlay) .sn-filter-overlay {
+  display: none;
+}
+
+.sn-sb {
+  position: absolute;
+  z-index: var(--sn-z-grid-scrollbar);
+  opacity: 1;
+  transition: opacity 0.15s ease;
+}
+.sn-sb-v {
+  top: 0;
+  right: 0;
+  width: var(--sn-sb-thick, 12px);
+}
+.sn-sb-h {
+  left: 0;
+  bottom: 0;
+  height: var(--sn-sb-thick, 12px);
+}
+.sn-sb--hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+.sn-sb-thumb {
+  @apply rounded-1;
+  position: absolute;
+  background: var(--ink-gray-4);
+  transition: background 0.12s ease;
+  cursor: grab;
+  touch-action: none;
+}
+.sn-sb-v .sn-sb-thumb {
+  top: 0;
+  @apply right-0.5 w-1.5;
+}
+.sn-sb-h .sn-sb-thumb {
+  left: 0;
+  @apply bottom-0.5 h-1.5;
+}
+.sn-sb-thumb:hover {
+  background: var(--ink-gray-5);
+}
+.sn-sb-dragging .sn-sb-thumb {
+  background: var(--ink-gray-6);
+  cursor: grabbing;
+}
+.sn-sb-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.sn-peer {
+  --rc: var(--peer-light);
+  --rc-tint: var(--peer-light-tint);
+  --rc-ink: var(--peer-light-ink);
+  --rc-selection: var(--peer-light-selection);
+}
+:root[data-theme='dark'] .sn-peer {
+  --rc: var(--peer-dark);
+  --rc-tint: var(--peer-dark-tint);
+  --rc-ink: var(--peer-dark-ink);
+  --rc-selection: var(--peer-dark-selection);
+}

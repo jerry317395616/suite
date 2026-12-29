@@ -1,3 +1,5 @@
+from collections.abc import Iterable
+
 import frappe
 from frappe import _
 from frappe.core.doctype.user.user import User, generate_keys
@@ -6,12 +8,13 @@ from frappe.utils.caching import request_cache
 from suite.utils import user_context
 
 RESERVED_USERS = ("Guest", "Administrator")
+GUEST_ROLE = "Suite Guest"
 
 
 def is_administrator(user: str) -> bool:
     """Returns True if the user is Administrator else False."""
 
-    return user == "Administrator"
+    return bool(user) and user.strip().casefold() == "administrator"
 
 
 @request_cache
@@ -50,6 +53,62 @@ def is_suite_user(user: str) -> bool:
     return has_role(user, "Suite User")
 
 
+def is_suite_guest(user: str) -> bool:
+    """Returns True if the user is a Suite Guest, a person from outside the company, else False.
+
+    Frappe's anonymous `Guest` user is a different thing, a visitor who is not
+    signed in, and Administrator is never a Suite Guest. The answer is read
+    fresh each time, so a role change earlier in the same request counts.
+    """
+    return user not in RESERVED_USERS and GUEST_ROLE in frappe.get_roles(user)
+
+
+def suite_guests(users: Iterable[str]) -> set[str]:
+    """Answer which of `users` are Suite Guests, in one query."""
+    wanted = sorted({user for user in users if user and user not in RESERVED_USERS})
+    if not wanted:
+        return set()
+    return set(
+        frappe.get_all(
+            "Has Role",
+            filters={"parenttype": "User", "role": GUEST_ROLE, "parent": ["in", wanted]},
+            pluck="parent",
+        )
+    )
+
+
+MEMBER_RANK = 0
+SYSTEM_MANAGER_RANK = 1
+ADMINISTRATOR_RANK = 2
+
+
+def rank(user: str) -> int:
+    """Rank Administrator above System Managers, and them above everyone else, Suite Admins included."""
+    if is_administrator(user):
+        return ADMINISTRATOR_RANK
+
+    return SYSTEM_MANAGER_RANK if "System Manager" in frappe.get_roles(user) else MEMBER_RANK
+
+
+def is_outranked_by(user: str, other: str) -> bool:
+    """Answer whether `other` is a technical identity that `user` has no authority over."""
+
+    return rank(other) > rank(user)
+
+
+def users_outranking(user: str) -> list[str]:
+    """Every user who outranks `user`."""
+
+    caller = rank(user)
+    if caller == ADMINISTRATOR_RANK:
+        return []
+    above = ["Administrator"]
+    if caller == MEMBER_RANK:
+        filters = {"role": "System Manager", "parenttype": "User", "parent": ("!=", "Administrator")}
+        above += frappe.get_all("Has Role", filters, pluck="parent", distinct=True)
+    return above
+
+
 def is_user_enabled(user: str) -> bool:
     """Returns True if the user account is enabled else False."""
 
@@ -65,21 +124,14 @@ def assign_role(user: User, role_name: str) -> None:
     enabled"), and it costs an extra `User.save` per role.
 
     When the Role does not yet exist (e.g. programmatic site setup before the
-    fixture syncs) it is created without Desk access so it matches its fixture.
-    A Role has Desk access unless told otherwise, and `User.set_system_user`
-    keys the new user's `user_type` off it, so leaving it out here would
-    silently make the user a System User.
+    fixture syncs) it is created with Desk access so it matches its fixture.
     """
-    # `before_insert` runs ahead of `set_new_name`, so `user.name` is still unset
-    # on a fresh User — fall back to the email it will be named after.
     identifier = user.name or user.email
     if not identifier or identifier in RESERVED_USERS:
         return
 
     if not frappe.db.exists("Role", role_name):
-        frappe.get_doc({"doctype": "Role", "role_name": role_name, "desk_access": 0}).insert(
-            ignore_permissions=True
-        )
+        frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(ignore_permissions=True)
 
     if any(row.role == role_name for row in user.get("roles") or []):
         return
@@ -88,22 +140,25 @@ def assign_role(user: User, role_name: str) -> None:
 
 
 def assign_suite_role(user: User, method: str | None = None) -> None:
-    """Grant the suite-wide "Suite User" role to a new User.
+    """Grant the suite-wide "Suite User" role to a new System User.
 
-    Wired to the User `before_insert` hook so every new user gets suite access
+    Wired to the User `before_insert` hook so new staff get suite access
     (mail, calendar, meet, ...) before Frappe validates the document — see
-    `assign_role` for why assignment happens before insert.
+    `assign_role` for why assignment happens before insert. The role carries
+    Desk access, so a Website User, such as another app's customer, is left out.
     """
 
-    assign_role(user, "Suite User")
+    if user.user_type == "System User":
+        assign_role(user, "Suite User")
 
 
 @frappe.whitelist(methods=["POST"])
 def generate_user_keys(user: str) -> dict:
     """Generates API and Secret keys for the user."""
 
+    user = frappe.db.get_value("User", user, "name") or user
     session_user = frappe.session.user
-    if is_system_manager(session_user) or session_user == user:
+    if session_user == user or (is_system_manager(session_user) and not is_outranked_by(session_user, user)):
         with user_context("Administrator"):
             return generate_keys(user)
 

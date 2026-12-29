@@ -1,0 +1,5 @@
+export const REMOTE = Symbol('collab-remote')
+export const ADOPT = Symbol('collab-adopt')
+export const RESTORE = Symbol('collab-restore')
+export const APPLIED_UPDATE = Symbol('collab-applied-update')
+export const MERGED_UPDATE = Symbol('collab-merged-update')

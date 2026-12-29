@@ -1,227 +1,209 @@
 <template>
-	<div
-		v-if="showImagesBanner"
-		class="text-ink-gray-6 mb-3 flex flex-col gap-3 rounded-4 border p-2.5 px-4 sm:flex-row sm:items-center"
-	>
-		<div class="flex min-w-0 flex-1 items-start gap-3">
-			<!-- Centered on the FIRST line, not on the block: the label wraps to two lines
-			     at 393px and a block-centered icon would float between them.
-
-			     leading-5 states the line box instead of leaving it at the preset's 1.15,
-			     which lands on 16.1px — tighter than a wrapped label wants, and not a
-			     number an icon can be centered on. At a stated 20px the offset is
-			     arithmetic: an 18px glyph, 1px of it either side. -->
-			<ImageOff class="mt-px h-4.5 w-4.5 shrink-0 stroke-1.5" />
-			<span class="text-ink-gray-8 min-w-0 flex-1 leading-5"> {{ blockedLabel }} </span>
-		</div>
-		<!-- On mobile the two answers split the width the row was already spending,
-		     40px tall — the same treatment the invite strip's RSVP control gets. -->
-		<div class="flex shrink-0 items-center justify-end gap-3 max-sm:w-full">
-			<!-- Outline, not ghost: at full width a borderless button reads as loose
-			     text rather than the other half of a pair of answers. -->
-			<Button
-				v-if="canTrust"
-				variant="outline"
-				class="max-sm:!h-10 max-sm:flex-1"
-				:label="__('Mark Sender as Trusted')"
-				@click="handleTrust"
-			/>
-			<Button
-				class="max-sm:!h-10 max-sm:flex-1 sm:w-28"
-				:label="__('Load Images')"
-				@click="imagesLoaded = true"
-			/>
-		</div>
-	</div>
-	<!-- `invisible`, never `v-show`, and the skeleton laid over the frame rather than standing in
-	     for it. iframe-resizer sizes the frame by asking the document inside it how tall it is, so
-	     the frame has to have a box the whole time it is being measured. Under `display: none` the
-	     document answers with the child's starting 1px; the parent writes that back as the frame's
-	     height, and the child's own visibility observer then reads a 1px frame as off-screen and
-	     stops reporting size at all. The message is blank from then on however tall its content is,
-	     and nothing recovers it — not a resize, not content changing inside the frame, not even
-	     being handed a real height. Only reloading the frame does, which is why re-selecting the
-	     mail was the one thing that worked. -->
-	<div class="relative w-full">
-		<IframeResizer
-			ref="frame"
-			class="w-full"
-			:class="{ invisible: !isIframeReady }"
-			license="GPLv3"
-			:scrolling="true"
-			:srcdoc
-			@on-ready="isIframeReady = true"
-		/>
-		<div v-if="!isIframeReady" class="absolute inset-0 animate-pulse space-y-2 py-4">
-			<div
-				v-for="i in 5"
-				:key="i"
-				class="bg-surface-gray-3 h-2"
-				:style="{ width: `${Math.floor(Math.random() * 40) + 60}%` }"
-			/>
-		</div>
-	</div>
+  <div class="w-full">
+    <iframe
+      v-if="srcdoc"
+      ref="frame"
+      class="w-full"
+      :class="{ invisible: !isMeasured }"
+      :style="{ height: `${height ?? 1}px` }"
+      scrolling="yes"
+      sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads"
+      :srcdoc
+    />
+  </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, useTemplateRef } from 'vue'
-import iframeResizerChildScript from '@iframe-resizer/child/index.umd.js?raw'
-// The package maps `./sfc` only via its (non-honored) `browser` field under
-// Vite 8/Rolldown, so import the concrete SFC file directly.
-// eslint-disable-next-line import/no-unresolved
-import IframeResizer from '@iframe-resizer/vue/iframe-resizer.vue'
-import DOMPurify from 'dompurify'
-import { ImageOff } from 'lucide-vue-next'
-import { Button } from 'frappe-ui'
+import { computed, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 
-import { analyzeRemoteAssets, blockRemoteAssets } from '@/apps/mail/utils'
-import { escapeBracketedAddresses } from '@/apps/mail/utils/html'
+import { mailReader, useMailDates } from '@/apps/mail/composables/useMailDates'
+import { isMac } from '@/apps/mail/utils'
 import { useComposeMail, useScreenSize, useTheme } from '@/apps/mail/utils/composables'
+import {
+  declaresFixedPalette,
+  isArtDirected,
+  normalizeToLightScheme,
+  remapEmailForDarkMode,
+} from '@/apps/mail/utils/darkMail'
+import { heldInlineImages, sendInlineImages } from '@/apps/mail/utils/frameImages'
+import { listenToFrame } from '@/apps/mail/utils/frameMessages'
+import { highlightBody } from '@/apps/mail/utils/highlightBody'
+import { wholeStyleSheet } from '@/apps/mail/utils/html'
+import type { NamedDate } from '@/apps/mail/utils/mailDates'
+import { mailDocumentPolicy, scriptNonce } from '@/apps/mail/utils/mailDocumentPolicy'
 import { parseMailto } from '@/apps/mail/utils/mailto'
 import { findQuoteRoots } from '@/apps/mail/utils/quotedContent'
-import {
-	declaresFixedPalette,
-	isArtDirected,
-	normalizeToLightScheme,
-	remapEmailForDarkMode,
-} from '@/apps/mail/utils/darkMail'
+import { sanitizeEmailHtml } from '@/apps/mail/utils/sanitizeEmail'
 
 const {
-	content,
-	blockImages = false,
-	canTrust = true,
-} = defineProps<{ content: string; blockImages?: boolean; canTrust?: boolean }>()
-const emit = defineEmits<{ trust: [] }>()
+  content,
+  blockImages = false,
+  highlight = '',
+  sentAt,
+  asSent = false,
+} = defineProps<{
+  content: string
+  blockImages?: boolean
+  highlight?: string
+  sentAt?: string
+  asSent?: boolean
+}>()
+const emit = defineEmits<{ pickDate: [date: NamedDate]; adaptable: [adaptable: boolean] }>()
+const mailDates = useMailDates()
 
 const { dataTheme } = useTheme()
 const { isMobile } = useScreenSize()
 const { requestCompose } = useComposeMail()
-const frame = useTemplateRef<{ $el: HTMLIFrameElement }>('frame')
+const frame = useTemplateRef<HTMLIFrameElement>('frame')
 
-const isIframeReady = ref(false)
+const height = ref<number>()
+const isMeasured = computed(() => height.value !== undefined)
 
-// Remote images are withheld until the reader opts in (per message), so a sender can't use them to track
-// when their mail was opened.
-const imagesLoaded = ref(false)
-// Trusting dismisses the banner instantly (and reveals images) without waiting for the sender's accept to
-// round-trip — otherwise the bar lingers before it disappears.
-const trusted = ref(false)
-const effectiveBlock = computed(() => blockImages && !imagesLoaded.value && !trusted.value)
-const remoteAssets = computed(() => analyzeRemoteAssets(content))
-// The banner is dismissed once the reader loads the images (or trusts the sender) — there's nothing
-// left to act on after that.
-const showImagesBanner = computed(
-	() => blockImages && !imagesLoaded.value && !trusted.value && remoteAssets.value.hasRemote,
-)
-const blockedLabel = computed(() => {
-	const n = remoteAssets.value.images
-	if (n === 0) return __('Remote content hidden to protect your privacy.')
-	return n === 1
-		? __('1 remote image hidden to protect your privacy.')
-		: __('{0} remote images hidden to protect your privacy.', [String(n)])
+const handleMessage = (event: MessageEvent) => {
+  if (event.data?.type === 'height') {
+    if (event.source !== frame.value?.contentWindow) return
+    const reported: unknown = event.data.height
+    if (typeof reported === 'number' && Number.isFinite(reported) && reported >= 0)
+      height.value = reported
+    return
+  }
+  if (event.data?.type === 'zoom') {
+    const iframe = frame.value
+    if (!iframe || event.source !== iframe.contentWindow) return
+    const { height: reported, shift } = event.data
+    if (typeof reported !== 'number' || !Number.isFinite(reported) || reported < 0) return
+    height.value = reported
+    iframe.style.height = `${reported}px`
+    if (typeof shift === 'number' && Number.isFinite(shift)) {
+      const thread = scrollerOf(iframe)
+      if (thread) thread.scrollTop += shift
+    }
+    return
+  }
+  if (event.data?.type === 'swipe-point') {
+    if (event.source !== frame.value?.contentWindow) return
+    const { phase, x, y, count } = event.data
+    if (!['start', 'move', 'end', 'cancel'].includes(phase)) return
+    if (typeof x !== 'number' || typeof y !== 'number') return
+    window.dispatchEvent(
+      new CustomEvent('email-swipe-point', {
+        detail: { phase, x, y, count: typeof count === 'number' ? count : 1 },
+      }),
+    )
+    return
+  }
+  if (event.data?.type === 'mail-date') {
+    if (event.source !== frame.value?.contentWindow) return
+    const date = body.value.dates[Number(event.data.index)]
+    if (date) emit('pickDate', date)
+    return
+  }
+  if (event.data?.type === 'mailto') {
+    if (event.source !== frame.value?.contentWindow) return
+
+    const draft = parseMailto(String(event.data.href ?? ''))
+    if (draft) requestCompose(draft)
+    return
+  }
+  if (event.data?.type === 'inline-images') {
+    const target = frame.value?.contentWindow
+    if (target && event.source === target) sendInlineImages(body.value.images, target)
+    return
+  }
+  if (event.data?.type === 'pointerdown') {
+    const iframe = frame.value
+    if (!iframe || event.source !== iframe.contentWindow) return
+    iframe.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }))
+    return
+  }
+  if (event.data?.type !== 'keyboard' || event.source !== frame.value?.contentWindow) return
+
+  const keyboardEvent = new KeyboardEvent(event.data.eventType, {
+    key: event.data.key,
+    ctrlKey: event.data.ctrlKey,
+    shiftKey: event.data.shiftKey,
+    altKey: event.data.altKey,
+    metaKey: event.data.metaKey,
+    bubbles: true,
+  })
+  document.dispatchEvent(keyboardEvent)
+}
+
+const MAX_ZOOM = 3
+
+const scrollerOf = (from: Element) => {
+  for (let el = from.parentElement; el; el = el.parentElement) {
+    const { overflowY } = getComputedStyle(el)
+    if (overflowY === 'auto' || overflowY === 'scroll') return el
+  }
+  return null
+}
+
+let stopListening = () => {}
+onMounted(() => (stopListening = listenToFrame(() => frame.value?.contentWindow, handleMessage)))
+onUnmounted(() => stopListening())
+
+const collapseQuotes = (doc: Document) => {
+  findQuoteRoots(doc).forEach((quote) => {
+    quote.classList.add('quote-hidden')
+    const button = doc.createElement('button')
+    button.innerHTML =
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>'
+    const label = doc.createElement('span')
+    label.textContent = __('Show quoted text')
+    button.dataset.show = __('Show quoted text')
+    button.dataset.hide = __('Hide quoted text')
+    button.appendChild(label)
+    button.className = 'quote-toggle'
+    quote.parentNode?.insertBefore(button, quote)
+  })
+}
+
+const keepStylesWhole = (doc: Document) => {
+  doc.querySelectorAll('style').forEach((style) => {
+    style.textContent = wholeStyleSheet(style.textContent ?? '')
+  })
+}
+
+const body = computed(() => {
+  const waiting = !!sentAt && mailDates.value === undefined
+  const doc = new DOMParser().parseFromString(sanitizeEmailHtml(content, blockImages), 'text/html')
+  normalizeToLightScheme(doc)
+  const adapts = dataTheme.value === 'dark' && !declaresFixedPalette(doc) && !isArtDirected(doc)
+  const remapped = adapts && !asSent
+  if (remapped) remapEmailForDarkMode(doc)
+  const dates =
+    sentAt && mailDates.value
+      ? mailDates.value.markMailDates(doc, sentAt, mailReader(), __('Create event'))
+      : []
+  if (doc.body) highlightBody(doc.body, highlight)
+  collapseQuotes(doc)
+  keepStylesWhole(doc)
+  const images = heldInlineImages(doc)
+  return { html: doc.documentElement.outerHTML, adapts, remapped, dates, images, waiting }
 })
 
-// Trusting reveals images and dismisses the banner now; the parent accepts the sender for future mail.
-const handleTrust = () => {
-	trusted.value = true
-	emit('trust')
-}
+watch(
+  () => body.value.adapts,
+  (adapts) => emit('adaptable', adapts),
+  { immediate: true },
+)
 
-// Listen for keyboard/swipe events from iframe
-const handleMessage = (event: MessageEvent) => {
-	// Horizontal swipes detected inside the iframe, re-broadcast for the thread pane's
-	// swipe navigation (MailboxView listens; it dedupes across EmailContent instances).
-	if (event.data?.type === 'swipe') {
-		window.dispatchEvent(new CustomEvent('email-swipe', { detail: event.data.direction }))
-		return
-	}
-	// A `mailto:` the reader clicked inside the message — open our own composer on it.
-	// Only this message's own frame gets to do that: `window` hears every window that
-	// can reach us (an attachment rendered in a frame, an embedder), and this one puts
-	// a stranger's address and body in front of the user as a ready-to-send draft.
-	if (event.data?.type === 'mailto') {
-		if (event.source !== (frame.value?.$el as HTMLIFrameElement | undefined)?.contentWindow)
-			return
-
-		const draft = parseMailto(String(event.data.href ?? ''))
-		if (draft) requestCompose(draft)
-		return
-	}
-	if (event.data?.type !== 'keyboard') return
-
-	// Create a synthetic keyboard event in the parent
-	const keyboardEvent = new KeyboardEvent(event.data.eventType, {
-		key: event.data.key,
-		ctrlKey: event.data.ctrlKey,
-		shiftKey: event.data.shiftKey,
-		altKey: event.data.altKey,
-		metaKey: event.data.metaKey,
-		bubbles: true,
-	})
-	document.dispatchEvent(keyboardEvent)
-}
-
-onMounted(() => window.addEventListener('message', handleMessage))
-onUnmounted(() => window.removeEventListener('message', handleMessage))
-
-// Collapse each quoted reply trail behind a toggle. findQuoteRoots knows every client's markup (Gmail,
-// Outlook, Apple Mail, …) and hands back one outermost element per trail — hiding it hides any quotes
-// nested inside.
-const collapseQuotes = (doc: Document) => {
-	findQuoteRoots(doc).forEach((quote) => {
-		quote.classList.add('quote-hidden')
-		// A labelled control, not a bare '···' chip — unlabelled, it was easy to miss
-		// that a reply hides a whole conversation underneath it.
-		const button = doc.createElement('button')
-		button.innerHTML =
-			'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 11h16M4 16h10"/></svg>'
-		const label = doc.createElement('span')
-		label.textContent = __('Show trimmed content')
-		// The toggle script runs inside the iframe, where __() doesn't exist — both
-		// translations ride along as data attributes instead.
-		button.dataset.show = __('Show trimmed content')
-		button.dataset.hide = __('Hide trimmed content')
-		button.appendChild(label)
-		// Styled by the .quote-toggle rules in the srcdoc stylesheet — a class, not
-		// inline styles, so the mobile variant can size the touch target up.
-		button.className = 'quote-toggle'
-		button.setAttribute(
-			'onclick',
-			"var hidden = this.nextElementSibling.classList.toggle('quote-hidden');" +
-				'this.lastElementChild.textContent = hidden ? this.dataset.show : this.dataset.hide;',
-		)
-		quote.parentNode?.insertBefore(button, quote)
-	})
-}
+const frameTheme = computed(() => (asSent ? 'light' : dataTheme.value))
+const colors = computed(() => THEME_CONFIG[frameTheme.value])
+const nonce = scriptNonce()
 
 const srcdoc = computed(() => {
-	let sanitized = DOMPurify.sanitize(escapeBracketedAddresses(content), DOMPURIFY_CONFIG)
-	if (effectiveBlock.value) sanitized = blockRemoteAssets(sanitized)
-	const doc = new DOMParser().parseFromString(sanitized, 'text/html')
-	// Two kinds of email render exactly as authored, dark theme or not: those
-	// declaring a fixed palette (suite's own templates), and art-directed ones
-	// — the author claimed the full canvas and painted with color — where
-	// remapping would second-guess a deliberate design. Everything else (plain
-	// mail, floating cards, replies quoting either kind) adapts to the dark
-	// canvas. Art direction is a DOM-shape check, not "does it declare dark
-	// support" — the email's own dark-scheme rules are dropped up front
-	// (sanitization guts the selectors they rely on, and half a dark design is
-	// worse than none), so every email is judged and remapped as its
-	// light-scheme self. Remap runs before collapseQuotes so the toggle buttons
-	// it inserts keep their exact theme colors.
-	normalizeToLightScheme(doc)
-	const remapped = dataTheme.value === 'dark' && !declaresFixedPalette(doc) && !isArtDirected(doc)
-	if (remapped) remapEmailForDarkMode(doc)
-	collapseQuotes(doc)
-	const transformedContent = doc.documentElement.outerHTML
+  if (body.value.waiting) return null
+  const { html: transformedContent, remapped } = body.value
 
-	/* eslint-disable no-useless-escape */
-	return `
+  return `
 		<!DOCTYPE html>
 		<html>
 		<head>
+			${mailDocumentPolicy(blockImages, nonce)}
 			<meta name="viewport" content="width=device-width, initial-scale=1">
-			<meta name="color-scheme" content="${dataTheme.value}">
+			<meta name="color-scheme" content="${frameTheme.value}">
 			<meta charset="UTF-8">
 			<style>
 				body {
@@ -283,40 +265,49 @@ const srcdoc = computed(() => {
 					display: none;
 				}
 
+				/* A quiet outlined pill: it says something is folded away without standing out more
+				   than the message it sits in. */
 				.quote-toggle {
 					display: inline-flex;
 					align-items: center;
 					gap: 6px;
-					background: ${colors.value.button};
-					color: ${colors.value.text};
-					padding: 4px 9px;
-					/* frappe-ui's standard button radius (rounded-4) */
-					border-radius: 8px;
+					height: 24px;
+					padding: 0 10px;
+					border: 1px solid ${colors.value.outline};
+					border-radius: 999px;
+					color: ${colors.value.muted};
+					font-size: 13px;
 					transition: background .2s;
 					margin: 12px 0;
+					/* iOS paints its own tap highlight over a pressed button, which shows blue on a
+					   phone; the press is shown by the button's own shade instead. */
+					-webkit-tap-highlight-color: transparent;
 				}
 
-				.quote-toggle:hover {
-					background: ${colors.value.buttonHover};
-				}
-
-				/* A finger target on mobile — matches the app's 40px mobile buttons,
-				   with the lg radius that size takes. Keyed on the app's own isMobile,
-				   not an iframe media query: the iframe only knows the reading pane's
-				   width, and a desktop pane narrowed by the sidebar is not a phone. */
-				${
-					isMobile.value
-						? `.quote-toggle {
-						padding: 10px 14px;
-						gap: 8px;
-						border-radius: 10px;
+				/* A phone keeps :hover on whatever was tapped last, which held the button shaded after
+				   a tap: there the shade lasts as long as the press. */
+				@media (hover: hover) {
+					.quote-toggle:hover {
+						background: ${colors.value.button};
 					}
-					.quote-toggle svg {
-						width: 14px;
-						height: 14px;
-					}`
-						: ''
 				}
+
+				.quote-toggle:active {
+					background: ${colors.value.button};
+				}
+
+				/* A finger's size on a phone. Keyed on the app's own isMobile, not an iframe media
+				   query: the iframe only knows the reading pane's width, and a desktop pane narrowed
+				   by the sidebar is not a phone. */
+				${
+          isMobile.value
+            ? `.quote-toggle {
+						height: 32px;
+						padding: 0 12px;
+						font-size: 14px;
+					}`
+            : ''
+        }
 
 				.email-pixel {
 					display: none !important;
@@ -330,17 +321,31 @@ const srcdoc = computed(() => {
 					display: none !important;
 				}
 
+				/* A date the reader can make an event of: underlined in the text's own colour, faintly,
+				   so it reads on any canvas the mail paints, and drawn without moving a thing. */
+				[data-mail-date] {
+					text-decoration: underline;
+					text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
+					text-underline-offset: 2px;
+					cursor: pointer;
+				}
+
+				[data-mail-date]:hover {
+					text-decoration-color: currentColor;
+				}
+
+				/* Code keeps its line breaks and indentation but wraps a line too long for the
+				   pane, as Gmail does: unwrapped, one long line (an inline <code> run in a
+				   notification) widened the whole message past the pane. */
 				pre, code {
 					font-family: 'Courier New', Courier, monospace;
-					white-space: pre;
-					overflow-x: auto;
+					white-space: pre-wrap;
 				}
 			</style>
-			<script> ${iframeResizerChildScript} <\/script>
 		</head>
 		<body>
 			${transformedContent}
-			<script>
+			<script nonce="${nonce}">
 				// The stylesheet's max-width clamp can't reach fixed-width tables nested
 				// inside other tables: during the outer table's intrinsic sizing a
 				// percentage max-width counts as auto, so the inner pixel width still
@@ -438,19 +443,220 @@ const srcdoc = computed(() => {
 					});
 				};
 
-				const normalizeAll = () => {
-					normalizeWidths();
-					unsquashImages();
+				// A phone layout can leave a text column narrower than its own padding (Google Workspace
+				// alerts: 25% of 344px, less 80px), and the wrapping above then breaks every word into
+				// letters. A column under two ems wide holding a longer word than that takes the full
+				// width instead. Left alone: cells sharing a row, which would squeeze each other; clipped
+				// boxes, which hide preview text; and vertical or CJK text, which can be meant to run down.
+				const widened = [];
+				const narrowColumns = () =>
+					widened.splice(0).forEach(([el, authored]) => (el.style.cssText = authored));
+				const widenColumns = () => {
+					narrowColumns();
+					document.querySelectorAll('td, th, div').forEach((el) => {
+						if (!el.clientWidth) return;
+						const style = getComputedStyle(el);
+						const room = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+						if (room >= 2 * parseFloat(style.fontSize)) return;
+						if (!/[^\\s\\u2e80-\\u9fff\\uac00-\\ud7af]{4}/.test(el.textContent)) return;
+						if (style.display === 'table-cell' && el.parentElement.children.length > 1) return;
+						if (style.overflowX !== 'visible' || style.writingMode.startsWith('vertical')) return;
+						widened.push([el, el.style.cssText]);
+						el.style.setProperty('box-sizing', 'border-box', 'important');
+						el.style.setProperty('width', '100%', 'important');
+					});
 				};
+
+				// The last resort, as in Apple Mail: what still overflows once everything that can
+				// reflow has (a row of fixed-size images, a nowrap run, a grid's own min-width) is
+				// scaled down to the pane, never clipped at its edge or panned inside it. Zoom rather
+				// than a transform, so the frame's measured height shrinks with it. A zoomed body that
+				// kept following the pane would get wider by the same scale, and whatever takes its
+				// width from the body (a 100% column with padding) would overflow again, so the body
+				// is laid out once as on a pane as wide as the message, held at that width, and that
+				// layout is what gets scaled. Everything is measured unzoomed, where every browser
+				// agrees. Each pass lets go of the hold before anything else measures, so a pane that
+				// widens gets the message back at full size.
+				const root = document.documentElement;
+				const bodyStyle = document.body.style;
+				// The hold saves the value each property had just before it (a sent <body style>, or
+				// what normalizeWidths wrote this pass) and puts it back on release; mail that fits
+				// is never touched.
+				let heldOver = null;
+				const hold = (values) => {
+					heldOver ??= {};
+					Object.entries(values).forEach(([name, value]) => {
+						if (!(name in heldOver))
+							heldOver[name] = [bodyStyle.getPropertyValue(name), bodyStyle.getPropertyPriority(name)];
+						bodyStyle.setProperty(name, value, 'important');
+					});
+				};
+				const release = () => {
+					if (!heldOver) return;
+					Object.entries(heldOver).forEach(([name, saved]) => bodyStyle.setProperty(name, ...saved));
+					heldOver = null;
+				};
+				let fit = 1;
+				const fitToPane = () => {
+					fit = 1;
+					const pane = root.clientWidth;
+					const content = root.scrollWidth;
+					if (!pane || content <= pane + 1) return;
+					const rootWidth = [root.style.getPropertyValue('width'), root.style.getPropertyPriority('width')];
+					root.style.setProperty('width', content + 'px', 'important');
+					const width = document.body.getBoundingClientRect().width;
+					root.style.setProperty('width', ...rootWidth);
+					hold({ 'box-sizing': 'border-box', width: width + 'px', 'min-width': '0', 'max-width': 'none' });
+					fit = pane / root.scrollWidth;
+					hold({ zoom: String(fit) });
+				};
+
+				// The reader's own zoom on top of that (a pinch, a double tap, below): 1 is the message as
+				// fitted. A transform, not zoom: WebKit leaves out of a zoom the font sizes a mail sets
+				// on its own elements, so their text would stay as it was while the rest grew. A scaled
+				// body still reaches as wide and as low as it is drawn, so the frame scrolls sideways
+				// over it and messageHeight measures it as drawn.
+				let scale = 1;
+				const applyScale = () => {
+					if (scale === 1) {
+						bodyStyle.removeProperty('transform');
+						bodyStyle.removeProperty('transform-origin');
+						return;
+					}
+					bodyStyle.setProperty('transform-origin', '0 0', 'important');
+					bodyStyle.setProperty('transform', 'scale(' + scale + ')', 'important');
+				};
+				// Everything is measured unscaled, and a zoomed message is put back where it was scrolled to.
+				const unscaled = (measure) => () => {
+					const x = window.scrollX;
+					bodyStyle.removeProperty('transform');
+					measure();
+					applyScale();
+					if (scale !== 1) window.scrollTo(x, window.scrollY);
+				};
+
+				const normalizeAll = unscaled(() => {
+					// Release first: normalizeWidths writes the same properties the hold saved.
+					release();
+					narrowColumns();
+					normalizeWidths();
+					widenColumns();
+					unsquashImages();
+					fitToPane();
+				});
 				normalizeAll();
-				window.addEventListener('resize', normalizeAll);
-				document.querySelectorAll('img').forEach((img) =>
-					img.addEventListener('load', unsquashImages),
-				);
+				// Only a new width lays the message out again: the frame also resizes each time the
+				// message's height changes, as zooming does at every step. The root's box, not
+				// clientWidth: a collapsed message's frame keeps its window's width, but its root has
+				// no box, so a message first laid out when it is opened is laid out then.
+				let laidOutWidth = root.getBoundingClientRect().width;
+				window.addEventListener('resize', () => {
+					const width = root.getBoundingClientRect().width;
+					if (!width || width === laidOutWidth) return;
+					laidOutWidth = width;
+					normalizeAll();
+				});
+				// An image that fails changes the layout as surely as one that arrives, so both
+				// refit; the window's own load is the backstop once every image has settled.
+				const refit = unscaled(() => {
+					// Release first, so what follows measures the unheld layout.
+					release();
+					widenColumns();
+					unsquashImages();
+					fitToPane();
+				});
+				document.querySelectorAll('img').forEach((img) => {
+					img.addEventListener('load', refit);
+					img.addEventListener('error', refit);
+				});
+				window.addEventListener('load', refit);
+
+				// The frame has no session of its own, so the page reads the message's inline images
+				// and hands them in here.
+				const inlineImages = document.querySelectorAll('img[data-inline-image]');
+				if (inlineImages.length) {
+					window.addEventListener('message', (e) => {
+						if (e.source !== window.parent || e.data?.type !== 'inline-image') return;
+						const src = URL.createObjectURL(e.data.image);
+						inlineImages.forEach((img) => {
+							if (img.dataset.inlineImage === String(e.data.index)) img.src = src;
+						});
+					});
+					window.parent.postMessage({ type: 'inline-images' }, '*');
+				}
+
+				// The frame is as tall as the page makes it, and the page only knows what it is told
+				// here: the height of the message, each time it changes. A sheet that fills its window
+				// (html, body { height: 100% }) would make the message as tall as the frame, which
+				// could then never shrink to it, so both take their height from their content.
+				root.style.setProperty('height', 'auto', 'important');
+				bodyStyle.setProperty('height', 'auto', 'important');
+				// The message is as tall as its root's box, unless something is drawn below that box:
+				// positioned content, a negative margin. scrollHeight says how far down that reaches,
+				// but never less than the frame's own height, so in a frame taller than the box it
+				// says nothing, and only the elements themselves can tell. Their answer is held to
+				// scrollHeight, which content clipped by its own container would otherwise pass.
+				const messageHeight = () => {
+					const box = Math.ceil(root.getBoundingClientRect().height);
+					const reach = root.scrollHeight;
+					if (reach <= box || reach > root.clientHeight) return Math.max(box, reach);
+					let lowest = box;
+					document.body.querySelectorAll('*').forEach((el) => {
+						lowest = Math.max(lowest, el.getBoundingClientRect().bottom + window.scrollY);
+					});
+					return Math.min(Math.ceil(lowest), reach);
+				};
+				// Collapsed, the message is not laid out and has no height: the frame keeps the one
+				// it had, and hears again when the message is opened.
+				// Zoomed, the message is as tall as it is at its own size, times the zoom. Measuring that
+				// can walk every element, so it is measured once and kept for as long as the message
+				// stays as it is, not at each step of a pinch.
+				let natural;
+				const measureNatural = unscaled(() => {
+					natural = messageHeight();
+				});
+				const scaledHeight = () => Math.ceil(natural * scale);
+				let reported;
+				// The frame resizes at each step of a zoom, to the height posted for it: what is drawn
+				// below the root's box can only have moved when the message is at its own size.
+				const reportHeight = (remeasure = true) => {
+					// Not clientWidth: a hidden frame keeps its window's width, but its root has no box.
+					if (!root.getBoundingClientRect().width) return;
+					if (remeasure || natural === undefined) measureNatural();
+					const height = scaledHeight();
+					if (height === reported) return;
+					reported = height;
+					window.parent.postMessage({ type: 'height', height }, '*');
+				};
+				// Whatever changes the root's box is seen here: an image or a font arriving, the
+				// quoted trail opening, the pane changing width. What is drawn below the box can
+				// change without it, when an image there arrives or the frame is resized.
+				const remeasureHeight = () => reportHeight();
+				new ResizeObserver(remeasureHeight).observe(root);
+				window.addEventListener('resize', () => reportHeight(scale === 1));
+				window.addEventListener('load', remeasureHeight);
+				document.querySelectorAll('img').forEach((img) => {
+					img.addEventListener('load', remeasureHeight);
+					img.addEventListener('error', remeasureHeight);
+				});
+
+				// A sandboxed frame can run in a process of its own: its script may run before it is told
+				// its width, and the browser puts off drawing it while it is out of view, so neither the
+				// observer nor a resize is heard. The message is laid out and measured here as soon as
+				// there is a width; one still collapsed is heard from when it is opened.
+				const layOutOnceSized = (tries) => {
+					if (root.getBoundingClientRect().width) window.dispatchEvent(new Event('resize'));
+					else if (tries) setTimeout(layOutOnceSized, 16, tries - 1);
+				};
+				layOutOnceSized(60);
 
 				// Forward keyboard events to parent
 				['keydown', 'keyup', 'keypress'].forEach(eventType => {
 					document.addEventListener(eventType, (e) => {
+						// ⌘P on a Mac, Ctrl+P elsewhere, is the thread's: forwarded, it prints the
+						// conversation. Left to the browser too, it would first print the whole app.
+						if (eventType === 'keydown' && e.${isMac ? 'metaKey' : 'ctrlKey'} && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p')
+							e.preventDefault();
 						window.parent.postMessage({
 							type: 'keyboard',
 							eventType: eventType,
@@ -463,7 +669,62 @@ const srcdoc = computed(() => {
 					});
 				});
 
-				// Forward link clicks to parent
+				// Presses never leave the frame, so a popover open over the page (a message's
+				// details, an invite's event) could not hear the one that should close it.
+				document.addEventListener('pointerdown', () => {
+					window.parent.postMessage({ type: 'pointerdown' }, '*');
+				});
+
+				// A date picked in the message goes to the app to make an event of: a press and release
+				// in place that selected nothing. A drag, or a press that ends a selection, is the reader
+				// selecting text.
+				const pickDate = (mark) =>
+					window.parent.postMessage({ type: 'mail-date', index: mark.dataset.mailDate }, '*');
+				document.addEventListener('keydown', (e) => {
+					const mark = e.target.closest?.('[data-mail-date]');
+					if (!mark || (e.key !== 'Enter' && e.key !== ' ')) return;
+					e.preventDefault();
+					pickDate(mark);
+				});
+				// A date is focusable so Tab reaches it, but a browser starts no selection at the edge of
+				// a focusable element: while a press on it lasts it isn't one. It is again once the press
+				// ends, wherever it ends, and before any key can move focus. Where the press began tells
+				// a tap from a drag; a click with no press of its own (a screen reader's) is a pick.
+				let press = null;
+				let unfocused = null;
+				const refocusable = () => {
+					unfocused?.setAttribute('tabindex', '0');
+					unfocused = null;
+				};
+				document.addEventListener('pointerdown', (e) => {
+					refocusable();
+					const mark = e.target.closest?.('[data-mail-date]');
+					press = mark ? { x: e.clientX, y: e.clientY, date: mark.dataset.mailDate } : null;
+					if (!mark?.hasAttribute('tabindex')) return;
+					mark.removeAttribute('tabindex');
+					unfocused = mark;
+				}, true);
+				['pointerup', 'lostpointercapture', 'keydown'].forEach((type) =>
+					document.addEventListener(type, refocusable, true),
+				);
+				document.addEventListener('pointercancel', () => {
+					refocusable();
+					press = null;
+				}, true);
+				// A drag let go outside the frame sends no pointerup here: the pointer back without a
+				// button down says it is over.
+				document.addEventListener('pointermove', (e) => {
+					if (!e.buttons) refocusable();
+				}, true);
+				const moved = (e, mark) => {
+					const pressed = press;
+					press = null;
+					if (!pressed || pressed.date !== mark.dataset.mailDate) return false;
+					return Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) > 4;
+				};
+
+				// Forward link clicks to parent. A link comes first, whatever is around it: the frame
+				// never follows one itself.
 				document.addEventListener('click', (e) => {
 					const anchor = e.target.closest('a');
 					if (anchor) {
@@ -476,14 +737,28 @@ const srcdoc = computed(() => {
 							window.parent.postMessage({ type: 'mailto', href: anchor.href }, '*');
 							return;
 						}
-						window.open(anchor.href, '_blank');
+						window.open(anchor.href, '_blank', 'noopener,noreferrer');
+						return;
 					}
+					// A quoted trail's toggle (see collapseQuotes) shows or hides the trail after it.
+					const toggle = e.target.closest('.quote-toggle');
+					if (toggle?.nextElementSibling && toggle.lastElementChild) {
+						const hidden = toggle.nextElementSibling.classList.toggle('quote-hidden');
+						toggle.lastElementChild.textContent = hidden ? toggle.dataset.show : toggle.dataset.hide;
+						return;
+					}
+					const mark = e.target.closest('[data-mail-date]');
+					if (!mark) return;
+					e.preventDefault();
+					if (!moved(e, mark) && document.getSelection()?.isCollapsed !== false) pickDate(mark);
 				});
 
-				// Forward horizontal swipes to the parent — touches never leave the iframe, so
-				// the thread pane's swipe navigation can't see them otherwise. A gesture that
-				// starts on horizontally scrollable content (incl. an overflowing body) means
-				// scroll, not navigate.
+				// Every touch point goes up to the page, which pulls the thread sideways under the finger
+				// (useThreadSwipe): touches never leave the frame, so the page cannot see them otherwise.
+				// Screen coordinates, as the page reads its own: the frame moves with the thread it is
+				// in, so a point inside it would shift under the finger. A gesture that starts on
+				// horizontally scrollable content (an overflowing body included) means scroll, and is
+				// not sent.
 				const inHorizontalScroller = (el) => {
 					const doc = document.documentElement;
 					if (doc.scrollWidth > doc.clientWidth + 1) return true;
@@ -495,36 +770,141 @@ const srcdoc = computed(() => {
 					}
 					return false;
 				};
-				// Same rule as useSwipeNav in the parent, and for the same reason: a gesture
-				// that has scrolled 24px vertically is a scroll and stays one, however it
-				// ends. Reading a message is mostly scrolling, so endpoint-only judgement
-				// paged the thread out from under the reader.
+				const sendPoint = (phase, touch, count) => window.parent.postMessage(
+					{ type: 'swipe-point', phase, x: touch.screenX, y: touch.screenY, count }, '*');
+				// The page decides what the gesture is by the same rule (LOCK_AT in platform/swipe-gesture):
+				// this copy only knows when to stop the frame scrolling under a drag.
 				let swipeOrigin = null;
-				let swipeScrolling = false;
+				let swipeLock = null;
+				// A second finger makes it a pinch or a two-finger scroll for good: the page is told, and
+				// lets it go, and the frame leaves it to the browser.
 				document.addEventListener('touchstart', (e) => {
-					swipeScrolling = false;
-					swipeOrigin = e.touches.length === 1 && !inHorizontalScroller(e.target)
-						? { x: e.touches[0].clientX, y: e.touches[0].clientY }
-						: null;
+					swipeLock = e.touches.length > 1 ? 'scroll' : null;
+					swipeOrigin = !inHorizontalScroller(e.target) ? e.touches[0] : null;
+					if (swipeOrigin) sendPoint('start', swipeOrigin, e.touches.length);
 				}, { passive: true });
+				// Once it is a scroll the page has nothing more to do with it until it ends.
 				document.addEventListener('touchmove', (e) => {
-					if (!swipeOrigin || swipeScrolling) return;
 					const touch = e.touches[0];
-					if (!touch) return;
-					const dy = touch.clientY - swipeOrigin.y;
-					if (Math.abs(dy) > 24 && Math.abs(dy) > Math.abs(touch.clientX - swipeOrigin.x))
-						swipeScrolling = true;
-				}, { passive: true });
+					if (!swipeOrigin || !touch || swipeLock === 'scroll') return;
+					const dx = touch.screenX - swipeOrigin.screenX;
+					const dy = touch.screenY - swipeOrigin.screenY;
+					if (!swipeLock && Math.hypot(dx, dy) >= 10)
+						swipeLock = Math.abs(dx) > Math.abs(dy) ? 'drag' : 'scroll';
+					if (swipeLock === 'scroll') return;
+					if (swipeLock === 'drag' && e.cancelable) e.preventDefault();
+					sendPoint('move', touch);
+				}, { passive: false });
 				document.addEventListener('touchend', (e) => {
 					if (!swipeOrigin) return;
-					const dx = e.changedTouches[0].clientX - swipeOrigin.x;
-					const dy = e.changedTouches[0].clientY - swipeOrigin.y;
-					const wasScrolling = swipeScrolling;
 					swipeOrigin = null;
-					swipeScrolling = false;
-					if (wasScrolling) return;
-					if (Math.abs(dx) < 64 || Math.abs(dx) < Math.abs(dy) * 2) return;
-					window.parent.postMessage({ type: 'swipe', direction: dx < 0 ? 'left' : 'right' }, '*');
+					sendPoint('end', e.changedTouches[0]);
+				}, { passive: true });
+				document.addEventListener('touchcancel', (e) => {
+					if (!swipeOrigin) return;
+					swipeOrigin = null;
+					sendPoint('cancel', e.changedTouches[0]);
+				}, { passive: true });
+
+				// Pinch to zoom the message, as a phone's own mail app does: the app around it (its
+				// toolbar, the subject, the reply bar) stays as it is, so the browser's zoom is off for
+				// the page and this zooms the message alone, from fitted to ${MAX_ZOOM} times its size.
+				// Zoomed in, it is wider than the frame and scrolls sideways in it (which is also what
+				// stops a sideways drag paging the thread, above), and taller, so the frame grows and
+				// the thread scrolls by as much as the point under the fingers moved down: it stays
+				// under them. A double tap zooms in on where it lands, or back out.
+				const zoomAt = (next, x, y, panX = 0, panY = 0) => {
+					const before = scale;
+					const pageX = window.scrollX + x;
+					const pageY = window.scrollY + y;
+					scale = Math.min(Math.max(next, 1), Math.max(1, ${MAX_ZOOM} / fit));
+					applyScale();
+					const ratio = scale / before;
+					window.scrollTo(pageX * ratio - x - panX, window.scrollY);
+					if (natural === undefined) measureNatural();
+					const height = scaledHeight();
+					reported = height;
+					window.parent.postMessage({ type: 'zoom', height, shift: pageY * ratio - pageY - panY }, '*');
+					return ratio;
+				};
+				let pinch = null;
+				let animation = 0;
+				const between = (a, b) => ({
+					x: (a.clientX + b.clientX) / 2,
+					y: (a.clientY + b.clientY) / 2,
+					// Screen points for how far the fingers went: the frame moves under them as it zooms
+					screenX: (a.screenX + b.screenX) / 2,
+					screenY: (a.screenY + b.screenY) / 2,
+					apart: Math.hypot(a.screenX - b.screenX, a.screenY - b.screenY),
+				});
+				document.addEventListener('touchstart', (e) => {
+					cancelAnimationFrame(animation);
+					if (e.touches.length === 2) {
+						const at = between(e.touches[0], e.touches[1]);
+						pinch = { ...at, scale };
+					} else if (e.touches.length > 2) pinch = null;
+				}, { passive: true });
+				// Not passive: the browser would zoom the whole app with the same fingers. A finger
+				// left down once the other lifts goes on panning, as the browser won't take it over.
+				document.addEventListener('touchmove', (e) => {
+					if (!pinch) return;
+					if (e.cancelable) e.preventDefault();
+					if (e.touches.length === 2) {
+						const at = between(e.touches[0], e.touches[1]);
+						zoomAt(pinch.scale * (at.apart / pinch.apart), at.x, at.y, at.screenX - pinch.screenX, at.screenY - pinch.screenY);
+						Object.assign(pinch, { screenX: at.screenX, screenY: at.screenY });
+					} else {
+						const touch = e.touches[0];
+						zoomAt(scale, touch.clientX, touch.clientY, touch.screenX - pinch.screenX, touch.screenY - pinch.screenY);
+						Object.assign(pinch, { screenX: touch.screenX, screenY: touch.screenY });
+					}
+				}, { passive: false });
+				document.addEventListener('gesturestart', (e) => e.preventDefault());
+
+				const zoomTo = (target, x, y) => {
+					const from = scale;
+					const start = performance.now();
+					const step = (now) => {
+						const done = Math.min(1, (now - start) / 200);
+						const ratio = zoomAt(from + (target - from) * (1 - (1 - done) ** 3), x, y);
+						// The point zoomed around is where it was on screen, so lower in the grown frame
+						y = (window.scrollY + y) * ratio - window.scrollY;
+						if (done < 1) animation = requestAnimationFrame(step);
+					};
+					animation = requestAnimationFrame(step);
+				};
+				let tap = null;
+				let lastTap = null;
+				document.addEventListener('touchstart', (e) => {
+					const touch = e.touches[0];
+					tap = e.touches.length === 1 ? { x: touch.screenX, y: touch.screenY, t: e.timeStamp } : null;
+					if (!tap) lastTap = null;
+				}, { passive: true });
+				document.addEventListener('touchmove', (e) => {
+					const touch = e.touches[0];
+					if (tap && Math.hypot(touch.screenX - tap.x, touch.screenY - tap.y) > 10) tap = null;
+				}, { passive: true });
+				// Not passive: a double tap is the zoom's, not a second click on what it landed on
+				document.addEventListener('touchend', (e) => {
+					if (pinch) {
+						const left = e.touches[0];
+						if (left) Object.assign(pinch, { screenX: left.screenX, screenY: left.screenY });
+						else pinch = null;
+						return;
+					}
+					if (!tap || e.touches.length) return;
+					const touch = e.changedTouches[0];
+					const second = lastTap && tap.t - lastTap.t < 300 &&
+						Math.hypot(tap.x - lastTap.x, tap.y - lastTap.y) < 40;
+					lastTap = second ? null : tap;
+					tap = null;
+					if (!second || e.target.closest?.('a, button, input, select, textarea, label, summary, [data-mail-date]')) return;
+					if (e.cancelable) e.preventDefault();
+					zoomTo(scale > 1.01 ? 1 : 2, touch.clientX, touch.clientY);
+				}, { passive: false });
+				document.addEventListener('touchcancel', () => {
+					pinch = null;
+					tap = null;
 				}, { passive: true });
 			<\/script>
 		</body>
@@ -532,113 +912,24 @@ const srcdoc = computed(() => {
 	`
 })
 
-const colors = computed(() => THEME_CONFIG[dataTheme.value])
-
-const DOMPURIFY_CONFIG = {
-	ALLOWED_TAGS: [
-		'html',
-		'head',
-		'body',
-		'title',
-		'meta',
-		'style',
-		'table',
-		'tbody',
-		'thead',
-		'tfoot',
-		'tr',
-		'td',
-		'th',
-		'div',
-		'span',
-		'p',
-		'br',
-		'strong',
-		'b',
-		'em',
-		'i',
-		'u',
-		// Highlighted text. Without it KEEP_CONTENT hands the words back unstyled, so a
-		// highlight applied in our own composer came back to the reader as plain text —
-		// while the text colour beside it, which rides a <span>, survived.
-		'mark',
-		'h1',
-		'h2',
-		'h3',
-		'h4',
-		'h5',
-		'h6',
-		'a',
-		'img',
-		'blockquote',
-		'ul',
-		'ol',
-		'li',
-		'pre',
-		'code',
-	],
-	ALLOWED_ATTR: [
-		'style',
-		'class',
-		'id',
-		'width',
-		'height',
-		'align',
-		'valign',
-		'cellpadding',
-		'cellspacing',
-		// Without colspan/rowspan a table email's grid falls apart: rows stop
-		// agreeing on column count, cells get crushed to slivers, and text can
-		// land outside its authored background (seen as invisible/vertical text).
-		'colspan',
-		'rowspan',
-		'border',
-		'bgcolor',
-		'color',
-		'href',
-		'src',
-		'alt',
-		'title',
-		'target',
-		'data-type',
-		'data-id',
-		'data-label',
-		'data-list',
-		'data-email-footer',
-		// Suite's own templates opt out of the dark-mode remap with this (see
-		// declaresFixedPalette); stripping it would silently re-enable remapping.
-		'data-fixed-palette',
-		'xmlns',
-		'content',
-		'name',
-		'http-equiv',
-		'charset',
-	],
-	KEEP_CONTENT: true,
-	ALLOW_UNKNOWN_PROTOCOLS: false,
-	WHOLE_DOCUMENT: true,
-	ADD_TAGS: ['meta', 'style', 'pre', 'code'],
-	ADD_ATTR: ['cellpadding', 'cellspacing', 'border', 'bgcolor', 'xmlns', 'charset'],
-	REMOVE_EMPTY: false,
-}
-
 const THEME_CONFIG = {
-	light: {
-		background: '#FFFFFF',
-		text: '#383838',
-		button: '#F3F3F3',
-		buttonHover: '#EDEDED',
-		link: '',
-	},
-	dark: {
-		// Match frappe-ui v2's dark `surface-base` (#171717) so the email body doesn't seam against
-		// the reading-pane background. Iframes don't inherit the parent's CSS vars, so it's concrete.
-		// Colors the email itself carries are remapped onto this canvas by remapEmailForDarkMode.
-		background: '#171717',
-		text: '#D4D4D4',
-		button: '#2B2B2B',
-		buttonHover: '#343434',
-		link: '#6CB6FF',
-	},
+  light: {
+    background: '#FFFFFF',
+    text: '#383838',
+    button: '#F3F3F3',
+    buttonHover: '#EDEDED',
+    muted: '#7C7C7C',
+    outline: '#E2E2E2',
+    link: '',
+  },
+  dark: {
+    background: '#171717',
+    text: '#D4D4D4',
+    button: '#2B2B2B',
+    buttonHover: '#343434',
+    muted: '#7A7A7A',
+    outline: '#383838',
+    link: '#6CB6FF',
+  },
 }
 </script>

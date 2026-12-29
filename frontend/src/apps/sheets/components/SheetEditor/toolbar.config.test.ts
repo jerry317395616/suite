@@ -1,87 +1,160 @@
-import { describe, it, expect, vi } from 'vitest'
-// @ts-expect-error — plain JS config factory, no type declarations.
-import { buildMoreToolbarOptions } from './toolbar.config.js'
+import { describe, expect, it, vi } from 'vitest'
 
-type Option = { label: string; onClick: () => void }
-type Group = { group: string; options: Option[] }
+import {
+  buildAlignOptions,
+  buildCurrencyOptions,
+  buildFontFamilyOptions,
+  buildNumberFormatOptions,
+  buildTextWrapOptions,
+} from './toolbar.config.js'
 
-/** Every callback the factory accepts, as a spy, so a menu click is observable. */
-function spies() {
-  return {
-    toggleFmt: vi.fn(),
-    toggleWrap: vi.fn(),
-    toggleFormatPainter: vi.fn(),
-    clearFormatting: vi.fn(),
-    adjustDecimals: vi.fn(),
-    openCfDialog: vi.fn(),
-    openHyperlinkDialog: vi.fn(),
-    toggleMerge: vi.fn(),
-    toggleSortFilter: vi.fn(),
-    applyBorder: vi.fn(),
-    zoomBy: vi.fn(),
-    resetZoom: vi.fn(),
-    openPivotDialog: vi.fn(),
-    openChartDialog: vi.fn(),
-    openNamedRangesDialog: vi.fn(),
-    runSmartFill: vi.fn(),
-  }
-}
+type Item = { label: string; selected?: boolean; onClick: (...args: unknown[]) => void }
+type Group = { group: string; options: Item[] }
 
-const labels = (groups: Group[]) => groups.flatMap((g) => g.options.map((o) => o.label))
+const marked = (items: Item[]) => items.flatMap((it) => (it.selected ? [it.label] : []))
+const markedIn = (groups: Group[]) => groups.flatMap((g) => marked(g.options))
 
-const find = (groups: Group[], label: string) =>
-  groups.flatMap((g) => g.options).find((o) => o.label === label)
-
-/**
- * Actions the formatting toolbar never renders a button for, at any width.
- * Listed by hand from the toolbar markup in `index.vue`, not derived from the
- * factory — the whole point is that these have nowhere else to go.
- */
-const MENU_ONLY = [
-  'Smart Fill (Ctrl+E)',
-  'Zoom in',
-  'Zoom out',
-  'Reset zoom',
-  'Pivot table…',
-  'Named ranges…',
-]
-
-describe('buildMoreToolbarOptions', () => {
-  it('keeps every action when the toolbar has collapsed its inline groups', () => {
-    const menu = buildMoreToolbarOptions({ ...spies(), collapsed: true }) as Group[]
-
-    for (const label of MENU_ONLY) expect(labels(menu)).toContain(label)
-    // The collapsed toolbar hides its inline buttons, so the menu carries those too.
-    expect(labels(menu)).toContain('Strikethrough')
-    expect(labels(menu)).toContain('Chart…')
-    expect(labels(menu)).toContain('All borders')
+describe('the Alignment menu', () => {
+  it('marks the horizontal and vertical alignment the cell has', () => {
+    const groups = buildAlignOptions({
+      setAlign: vi.fn(),
+      setValign: vi.fn(),
+      align: 'left',
+      valign: 'top',
+    })
+    expect(markedIn(groups)).toEqual(['Left', 'Top'])
   })
 
-  it('offers only the menu-only actions when the toolbar is wide', () => {
-    const menu = buildMoreToolbarOptions({ ...spies(), collapsed: false }) as Group[]
-
-    expect(labels(menu).sort()).toEqual([...MENU_ONLY].sort())
+  it('marks nothing when the cells differ', () => {
+    const groups = buildAlignOptions({ setAlign: vi.fn(), setValign: vi.fn() })
+    expect(markedIn(groups)).toEqual([])
   })
 
-  it('never lists an empty group', () => {
-    const menu = buildMoreToolbarOptions({ ...spies(), collapsed: false }) as Group[]
+  it('still applies the option that is clicked', () => {
+    const setAlign = vi.fn()
+    const setValign = vi.fn()
+    const groups = buildAlignOptions({ setAlign, setValign, align: 'left', valign: 'top' })
+    groups[0]!.options[1]!.onClick()
+    groups[1]!.options[2]!.onClick()
+    expect(setAlign).toHaveBeenCalledWith('center')
+    expect(setValign).toHaveBeenCalledWith('bottom')
+  })
+})
 
-    expect(menu.length).toBeGreaterThan(0)
-    for (const group of menu) expect(group.options.length).toBeGreaterThan(0)
+describe('the Text wrapping menu', () => {
+  it.each([
+    ['overflow', 'Overflow'],
+    ['clip', 'Clip'],
+    ['wrap', 'Wrap'],
+  ])('marks %s', (wrap, label) => {
+    expect(marked(buildTextWrapOptions({ setTextWrap: vi.fn(), wrap }))).toEqual([label])
   })
 
-  it('runs the matching action when a menu option is chosen', () => {
-    const actions = spies()
+  it('marks nothing when the cells differ, and applies the option that is clicked', () => {
+    const setTextWrap = vi.fn()
+    const items = buildTextWrapOptions({ setTextWrap, wrap: null })
+    expect(marked(items)).toEqual([])
+    items[1]!.onClick()
+    expect(setTextWrap).toHaveBeenCalledWith('clip')
+  })
+})
 
-    for (const collapsed of [true, false]) {
-      const menu = buildMoreToolbarOptions({ ...actions, collapsed }) as Group[]
-      find(menu, 'Pivot table…')!.onClick()
-      find(menu, 'Named ranges…')!.onClick()
-      find(menu, 'Zoom in')!.onClick()
-    }
+describe('the Number format menu', () => {
+  const groups = [
+    {
+      group: 'General',
+      options: [
+        { label: 'General', value: '' },
+        { label: 'Plain text', value: 'text' },
+      ],
+    },
+    { group: 'Number', options: [{ label: 'Percent', value: 'percentage' }] },
+  ]
 
-    expect(actions.openPivotDialog).toHaveBeenCalledTimes(2)
-    expect(actions.openNamedRangesDialog).toHaveBeenCalledTimes(2)
-    expect(actions.zoomBy).toHaveBeenCalledWith(0.1)
+  it('marks General on a cell with no number format', () => {
+    const items = buildNumberFormatOptions(groups, {
+      current: '',
+      choose: vi.fn(),
+      openCustom: vi.fn(),
+    })
+    expect(markedIn(items)).toEqual(['General'])
+  })
+
+  it('marks the format the cell has, and nothing when the cells differ', () => {
+    const opts = { choose: vi.fn(), openCustom: vi.fn() }
+    expect(markedIn(buildNumberFormatOptions(groups, { ...opts, current: 'percentage' }))).toEqual([
+      'Percent',
+    ])
+    expect(markedIn(buildNumberFormatOptions(groups, { ...opts, current: null }))).toEqual([])
+  })
+
+  it('applies the option that is clicked, and keeps Custom format… last', () => {
+    const choose = vi.fn()
+    const openCustom = vi.fn()
+    const items = buildNumberFormatOptions(groups, { current: '', choose, openCustom })
+    items[1]!.options[0]!.onClick()
+    items.at(-1)!.options[0]!.onClick()
+    expect(choose).toHaveBeenCalledWith('percentage')
+    expect(openCustom).toHaveBeenCalled()
+  })
+})
+
+describe('the Currency menu', () => {
+  const picks = [
+    { code: 'USD', label: 'USD ($)' },
+    { code: 'JPY', label: 'JPY (¥)' },
+  ]
+
+  it('marks the currency the cell has, and nothing on a plain number', () => {
+    expect(
+      marked(buildCurrencyOptions(picks, { current: 'currency:JPY:0', choose: vi.fn() })),
+    ).toEqual(['JPY (¥)'])
+    expect(marked(buildCurrencyOptions(picks, { current: '', choose: vi.fn() }))).toEqual([])
+  })
+
+  it('applies the currency that is clicked', () => {
+    const choose = vi.fn()
+    buildCurrencyOptions(picks, { current: null, choose })[0]!.onClick()
+    expect(choose).toHaveBeenCalledWith('currency:USD:2')
+  })
+})
+
+describe('the Font menu', () => {
+  const options = [
+    { label: 'Inter', value: 'inter' },
+    { label: 'Georgia', value: 'serif' },
+  ]
+
+  it('marks the font the cell has', () => {
+    const items = buildFontFamilyOptions(options, {
+      label: 'Georgia',
+      own: null,
+      marked: true,
+      setFontFamily: vi.fn(),
+    })
+    expect(marked(items)).toEqual(['Georgia'])
+  })
+
+  it('marks nothing when the cells differ', () => {
+    const items = buildFontFamilyOptions(options, {
+      label: 'Georgia',
+      own: 'Lato',
+      marked: false,
+      setFontFamily: vi.fn(),
+    })
+    expect(items.map((it) => it.label)).toEqual(['Lato', 'Inter', 'Georgia'])
+    expect(marked(items)).toEqual([])
+  })
+
+  it('applies the font that is clicked', () => {
+    const setFontFamily = vi.fn()
+    const items = buildFontFamilyOptions(options, {
+      label: 'Inter',
+      own: null,
+      marked: true,
+      setFontFamily,
+    })
+    items[1]!.onClick()
+    expect(setFontFamily).toHaveBeenCalledWith('serif')
   })
 })

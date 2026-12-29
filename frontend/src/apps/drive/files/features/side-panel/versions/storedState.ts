@@ -1,0 +1,8 @@
+export function fromBase64(text: string): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from(atob(text), (char) => char.charCodeAt(0))
+}
+
+export async function readStoredState(text: string): Promise<Uint8Array> {
+  const stream = new Response(fromBase64(text)).body!.pipeThrough(new DecompressionStream('gzip'))
+  return new Uint8Array(await new Response(stream).arrayBuffer())
+}

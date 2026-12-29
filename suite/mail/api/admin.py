@@ -1,8 +1,8 @@
 """The mail dashboard's admin API: members, groups, mailing lists and domains.
 
 The site holds its members as Frappe Users; the mail directory behind them (accounts, groups,
-lists, domains) lives on Suite Cloud, which owns the cluster. Every directory read or change
-here goes through the Suite Cloud client, scoped to this site. Objects are identified by their
+lists, domains) lives in Mailroom, which owns the cluster. Every directory read or change
+here goes through the Mailroom client, scoped to this site. Objects are identified by their
 address, which the dashboard uses as the id.
 """
 
@@ -14,33 +14,29 @@ from typing import Any, Literal
 
 import frappe
 from frappe import _
-from frappe.query_builder.functions import Count, IfNull, Max
-from frappe.utils import cint, flt, validate_email_address
+from frappe.query_builder.functions import Coalesce, Count, IfNull, Max, NullIf
+from frappe.utils import cint, flt, get_user_display_id, validate_email_address
 from pypika import Case, Order
 
+from suite.mail import mailroom, suite_cloud
 from suite.mail.api.utils import get_avatar_url
 from suite.mail.directory import GB, get_account_metadata, get_active_domain_names
 from suite.mail.directory import get_domains as get_site_domains
-from suite.mail.suite_cloud import get_client
+from suite.mail.mailroom import get_client
 from suite.mail.utils import log_mail_error
 from suite.mail.utils.dns import ZoneFileRecord
 from suite.mail.utils.dt import from_utc_z, to_utc_z
 from suite.mail.utils.logger import log_admin_action
 from suite.mail.utils.user import get_account_email
 from suite.mail.utils.validation import is_subaddressed_email
-from suite.suite_core.utils import is_suite_cloud_configured
 from suite.utils.rate_limiter import dynamic_rate_limit
 from suite.utils.user import is_suite_admin, is_system_manager, is_user_enabled
 
-# Desk-style paging: the same page lengths as the list view, 100 by default.
 PAGE_LENGTHS = (20, 100, 500)
 DEFAULT_PAGE_LENGTH = 100
 
 
-PICKER_PAGE = 20  # rows an account picker shows per search
-
-
-# --- permissions ------------------------------------------------------------------------------
+PICKER_PAGE = 20
 
 
 def check_admin_permission(action: str, target: Any = None) -> str:
@@ -60,12 +56,14 @@ def check_admin_permission(action: str, target: Any = None) -> str:
     """
 
     user = frappe.session.user
-    if (not is_suite_admin(user) and not is_system_manager(user)) or not is_user_enabled(user):
+    if (user != "Administrator" and not is_suite_admin(user)) or not is_user_enabled(user):
         frappe.throw(
-            _("User {0} does not have permission to {1}.").format(frappe.bold(user), action),
+            _("User {0} does not have permission to {1}.").format(
+                frappe.bold(get_user_display_id(user)), action
+            ),
             frappe.PermissionError,
         )
-    is_suite_cloud_configured(raise_exception=True)
+    mailroom.is_configured(raise_exception=True)
     if not action.startswith("view "):
         log_admin_action(action, target)
     return user
@@ -86,16 +84,18 @@ def check_member_target(member_id: str) -> str:
     if not member_id or member_id in frappe.STANDARD_USERS:
         frappe.throw(_("{0} is not a mail account.").format(frappe.bold(member_id)), frappe.PermissionError)
     if not frappe.db.exists("User Settings", {"user": member_id, "username": ["is", "set"]}):
-        frappe.throw(_("{0} is not a mail account.").format(frappe.bold(member_id)), frappe.PermissionError)
+        frappe.throw(
+            _("{0} is not a mail account.").format(frappe.bold(get_user_display_id(member_id))),
+            frappe.PermissionError,
+        )
     if is_system_manager(member_id) and not is_system_manager(frappe.session.user):
         frappe.throw(
-            _("You do not have permission to act on {0}.").format(frappe.bold(member_id)),
+            _("You do not have permission to act on {0}.").format(
+                frappe.bold(get_user_display_id(member_id))
+            ),
             frappe.PermissionError,
         )
     return member_id
-
-
-# --- domains ------------------------------------------------------------------------------------
 
 
 DOMAIN_STATUSES = ("Active", "Pending Verification", "Disabled")
@@ -120,15 +120,15 @@ def _domain_row(domain: dict) -> dict:
         "sub_addressing": bool(domain.get("sub_addressing")),
         "allow_relaying": bool(domain.get("allow_relaying")),
         "is_verified": bool(domain.get("is_verified")),
+        "is_hosted": bool(domain.get("is_hosted")),
         "last_verified_at": to_utc_z(domain.get("last_verified_at")),
         "created_at": to_utc_z(domain.get("created_at")),
     }
 
 
 def _dns_record_row(record: dict) -> dict:
-    """The record as Suite Cloud's Mail Domain holds it: relative host, raw value, SRV fields apart."""
+    """The record as Mailroom's Mail Domain holds it: relative host, raw value, SRV fields apart."""
 
-    # The integer fields default to 0 on Suite Cloud; they only mean something for MX and SRV.
     record_type = record.get("type")
     has_priority = record_type in ("MX", "SRV")
     has_srv_fields = record_type == "SRV"
@@ -160,7 +160,7 @@ def get_domain_ownership_record(name: str) -> dict:
 @frappe.whitelist(methods=["POST"])
 @dynamic_rate_limit()
 def add_domain(name: str, description: str | None = None) -> str:
-    """Adds the domain to the site; Suite Cloud requires its ownership record to resolve first."""
+    """Adds the domain to the site; Mailroom requires its ownership record to resolve first."""
 
     check_admin_permission("add domains", name)
     domain = get_client().call("mail.domains.create_domain", domain=name, description=description)
@@ -174,7 +174,6 @@ def get_domains(
     check_admin_permission("view domains")
     if status and status not in DOMAIN_STATUSES:
         frappe.throw(_("Unknown domain status {0}.").format(status))
-    # No suppress here: a Suite Cloud refusal must reach the page, not read as "no domains".
     rows = [_domain_row(domain) for domain in get_site_domains()]
     if status:
         rows = [row for row in rows if row["status"] == status]
@@ -183,7 +182,7 @@ def get_domains(
 
 @frappe.whitelist()
 def get_domain(domain_id: str) -> dict:
-    """The domain with the DNS records its owner has to publish, as Suite Cloud lists them."""
+    """The domain with the DNS records its owner has to publish, as Mailroom lists them."""
 
     check_admin_permission("view domains")
     domain = get_client().call("mail.domains.get_domain", domain=domain_id)
@@ -196,7 +195,7 @@ def get_domain(domain_id: str) -> dict:
 
 @frappe.whitelist(methods=["POST"])
 def verify_domain(domain_id: str) -> dict:
-    """Asks Suite Cloud to resolve the domain's records now instead of at the next hourly check."""
+    """Asks Mailroom to resolve the domain's records now instead of at the next hourly check."""
 
     check_admin_permission("verify domains", domain_id)
     result = get_client().call("mail.domains.verify_dns_records", domain=domain_id)
@@ -237,7 +236,7 @@ def update_domain(
 
 @frappe.whitelist(methods=["POST"])
 def set_domain_enabled(domain_id: str, enabled: bool) -> dict:
-    """Disabling also drops the domain's verification on Suite Cloud; enabling needs a fresh verify."""
+    """Disabling also drops the domain's verification in Mailroom; enabling needs a fresh verify."""
 
     check_admin_permission("enable domains" if enabled else "disable domains", domain_id)
     return _domain_row(
@@ -255,7 +254,7 @@ def delete_domain(domain_id: str) -> None:
 def get_enabled_domains() -> list[str]:
     """Domains offered when adding accounts, groups and lists: only active ones take them.
 
-    A Suite Cloud that cannot be reached is an error, not an empty list: the dialogs that offer
+    A Mailroom that cannot be reached is an error, not an empty list: the dialogs that offer
     these would otherwise tell an admin that the site has no domains.
     """
 
@@ -297,10 +296,6 @@ def get_domain_dns_json(domain_id: str) -> str:
     return json.dumps(_domain_records(domain_id), indent=4)
 
 
-# --- DMARC reports -------------------------------------------------------------------------------
-
-# The periods the DMARC and TLS report pages offer, 0 being everything Suite Cloud still holds (its
-# retention is the operator's choice and may run to years); a summary is one aggregate query per call.
 REPORT_PERIODS = (0, 7, 30, 90)
 
 
@@ -416,9 +411,6 @@ def _dmarc_totals(row: dict) -> dict:
         "spf_passed": cint(row.get("spf_passed")),
         "pass_rate": round(passed * 100 / messages) if messages else None,
     }
-
-
-# --- TLS reports ---------------------------------------------------------------------------------
 
 
 @frappe.whitelist()
@@ -549,11 +541,8 @@ def _tls_totals(row: dict) -> dict:
     }
 
 
-# --- reports (DMARC and TLS alike) ---------------------------------------------------------------
-
-
 def _report_domain(domain_id: str | None) -> str | None:
-    """A domain the way Suite Cloud names one, or None for all of the site's domains.
+    """A domain the way Mailroom names one, or None for all of the site's domains.
 
     Frappe checks the annotated types on the way in; this only settles the spelling.
     """
@@ -566,9 +555,6 @@ def _report_period(days) -> int:
     if days not in REPORT_PERIODS:
         frappe.throw(_("Period must be one of {0} days.").format(", ".join(map(str, REPORT_PERIODS))))
     return days
-
-
-# --- members --------------------------------------------------------------------------------------
 
 
 @frappe.whitelist(methods=["POST"])
@@ -590,13 +576,14 @@ def add_member(
     locale: str | None = None,
     time_zone: str | None = None,
     disable_receiving: bool = False,
-) -> None:
+) -> dict:
     """Creates a member, right away or by invitation.
 
     ``username``/``domain`` are the primary address (becomes the User); ``aliases`` are additional
     full email addresses attached to the same account. ``groups`` and ``mailing_lists`` are the
     addresses of groups and lists the account joins once it is created — right away when invites
-    are off, on verification otherwise. ``quota_gb`` unset or 0 means no disk limit.
+    are off, on verification otherwise. Suite sets no disk quota: the account takes the default
+    of the site's Mail Tenant.
     ``disable_receiving`` makes the account send-only: mail addressed to it bounces back.
 
     ``locale`` and ``time_zone``, like the name and password, only apply when the account is created
@@ -604,7 +591,63 @@ def add_member(
     """
 
     check_admin_permission("add members", f"{username}@{domain}")
-    account_request = frappe.new_doc("Mail Account Request")
+    from suite.suite_core.account_state import write
+    from suite.suite_core.storage import state
+
+    if not send_invite and not (first_name or "").strip():
+        frappe.throw(_("First name is required to create an account right away"))
+    state(lock=True)
+    address = f"{username}@{domain}".strip().lower()
+    holder = frappe.db.get_value("User Settings", {"username": address}, "user")
+    completed = (
+        frappe.db.get_value(
+            "Mail Account Request",
+            {"account": address, "is_verified": 1, "suite_user": holder},
+            ["invited_by", "is_admin", "send_invite"],
+            as_dict=True,
+        )
+        if holder
+        else None
+    )
+    if completed:
+        if (
+            completed.invited_by != frappe.session.user
+            or bool(completed.is_admin) != bool(is_admin)
+            or bool(completed.send_invite) != bool(send_invite)
+        ):
+            frappe.throw(_("This business address is already claimed"))
+        from suite.suite_core.account_state import read
+
+        return {
+            "success": True,
+            "user": holder,
+            "status": read(holder).get("status", "Active"),
+            "error": None,
+            "temporary_password": None,
+            "expires_at": None,
+        }
+    pending = frappe.db.get_value("Mail Account Request", {"account": address, "is_verified": 0}, "name")
+    if pending:
+        account_request = frappe.get_doc("Mail Account Request", pending)
+        if bool(account_request.is_admin) != bool(is_admin) or bool(account_request.send_invite) != bool(
+            send_invite
+        ):
+            frappe.throw(
+                _(
+                    "This address has an existing creation request. Revoke it before changing its role or creation path."
+                )
+            )
+        if send_invite:
+            return {
+                "success": True,
+                "user": address,
+                "status": "Pending",
+                "error": None,
+                "temporary_password": None,
+                "expires_at": None,
+            }
+    else:
+        account_request = frappe.new_doc("Mail Account Request")
     account_request.account = f"{username}@{domain}"
     account_request.aliases = "\n".join(_listify(aliases))
     account_request.groups = "\n".join(str(g) for g in _listify(groups))
@@ -616,12 +659,132 @@ def add_member(
     account_request.invited_by = frappe.session.user
     account_request.backup_email = backup_email
     account_request.send_invite = cint(send_invite)
-    # Arrives as UTC like every other timestamp; the doctype field holds system time.
+    account_request.first_name = first_name
+    account_request.last_name = last_name
+    account_request.locale = locale
+    account_request.time_zone = time_zone
     account_request.expires_at = from_utc_z(expires_at)
-    account_request.insert()
+    if account_request.is_new():
+        account_request.insert(ignore_permissions=True)
 
     if not send_invite:
-        account_request.force_verify_and_create_account(first_name, last_name, password, locale, time_zone)
+        return create_account_now(account_request, first_name, last_name, locale, time_zone)
+    return {
+        "success": True,
+        "user": address,
+        "status": "Pending",
+        "error": None,
+        "temporary_password": None,
+        "expires_at": None,
+    }
+
+
+def create_account_now(
+    account_request, first_name: str, last_name: str | None, locale: str | None, time_zone: str | None
+) -> dict:
+    """Creates the requested account right away and answers the one-time temporary password.
+
+    A failure is an outcome, not an error: the request and its partial Suite user stay behind as
+    "Setup failed" so the admin can retry it (same operation, no duplicate account) or remove it.
+    The failure is logged with its traceback, and its reason is what the admin reads.
+    """
+
+    from suite.suite_core.account_state import write
+
+    printed = len(frappe.local.message_log)
+    try:
+        credential = account_request.force_verify_and_create_account(
+            first_name, last_name, None, locale, time_zone
+        )
+    except frappe.QueryDeadlockError:
+        raise
+    except Exception as e:
+        log_mail_error(f"Account setup failed for {account_request.account}", frappe.get_traceback())
+        del frappe.local.message_log[printed:]
+        account_request.is_verified = 0
+        account_request.save(ignore_permissions=True)
+        if account_request.suite_user:
+            write(
+                account_request.suite_user,
+                account=account_request.account,
+                operation=account_request.name,
+                status="Setup failed",
+            )
+        reason = frappe.utils.strip_html(str(e)).strip()
+        return {
+            "success": False,
+            "user": account_request.account,
+            "status": "Setup failed",
+            "error": _("Account setup failed: {0}").format(reason)
+            if reason
+            else _("Account setup failed. Retry this creation; normal access remains blocked."),
+            "temporary_password": None,
+            "expires_at": None,
+        }
+    return {**credential, "success": True, "status": "Password change required", "error": None}
+
+
+def _failed_creation(name: str):
+    """The locked request of a direct creation that did not finish; anything else is refused."""
+
+    frappe.db.get_value("Mail Account Request", name, "name", for_update=True)
+    request = frappe.get_doc("Mail Account Request", name)
+    if request.is_verified or request.send_invite or not request.invited_by:
+        frappe.throw(_("Only an account creation that failed can be retried or removed"))
+    return request
+
+
+@frappe.whitelist(methods=["POST"])
+@dynamic_rate_limit()
+def retry_account_creation(name: str) -> dict:
+    """Retries a failed direct creation under the same operation, so no second account is made."""
+
+    check_admin_permission("retry account creation", name)
+    from suite.suite_core.storage import state
+
+    state(lock=True)
+    request = _failed_creation(name)
+    names = (
+        frappe.db.get_value("User", request.suite_user, ["first_name", "last_name"])
+        if request.suite_user
+        else None
+    )
+    first_name, last_name = names or (
+        request.first_name or request.account.split("@", 1)[0],
+        request.last_name,
+    )
+    return create_account_now(request, first_name, last_name, request.locale, request.time_zone)
+
+
+@frappe.whitelist(methods=["POST"])
+def remove_failed_creation(name: str) -> None:
+    """Removes a failed direct creation: the request, its never-used Suite user and its Mail account.
+
+    Only a Mail account this creation made (its setup description names the request) is deleted;
+    one at the same address with any other owner is left alone. A user who has signed in, or whose
+    setup is not in the failed state, is refused rather than deleted.
+    """
+
+    check_admin_permission("remove failed account creation", name)
+    from suite.mail.directory import delete_account_by_email, find_account
+    from suite.suite_core.account_state import read
+    from suite.suite_core.storage import state
+
+    state(lock=True)
+    request = _failed_creation(name)
+    user = request.suite_user
+    if user and (
+        read(user).get("status") != "Setup failed" or frappe.db.get_value("User", user, "last_login")
+    ):
+        frappe.throw(_("This user is in use; disable and delete them from their account page instead"))
+    account = find_account(request.account)
+    if account and account.get("description") == f"Suite setup {request.name}":
+        delete_account_by_email(request.account)
+    frappe.delete_doc("Mail Account Request", request.name, ignore_permissions=True)
+    if user:
+        frappe.delete_doc("Suite Account State", user, ignore_permissions=True, ignore_missing=True)
+        frappe.delete_doc("User", user, ignore_permissions=True)
+    log_admin_action("remove failed account creation", request.account)
 
 
 @frappe.whitelist()
@@ -650,6 +813,7 @@ def get_members(
         .on(USER.name == USER_SETTINGS.user)
         .select(
             USER.name,
+            USER.email,
             USER.full_name,
             USER.user_image,
             USER.last_active,
@@ -663,11 +827,14 @@ def get_members(
     if is_enabled is not None:
         query = query.where(USER.enabled == (1 if is_enabled else 0))
     if search:
-        query = query.where(USER.name.like(f"%{search}%") | USER.full_name.like(f"%{search}%"))
+        query = query.where(
+            USER.name.like(f"%{search}%")
+            | USER.email.like(f"%{search}%")
+            | USER.full_name.like(f"%{search}%")
+        )
     if is_admin is not None:
         query = query.having(is_admin_expr == (1 if is_admin else 0))
 
-    # The grouped query is the row source; counting it as a subquery keeps the admin filter honest.
     total = frappe.qb.from_(query.as_("members")).select(Count("*")).run()[0][0]
     users = (
         query.orderby(is_admin_expr, order=Order.desc)
@@ -677,11 +844,11 @@ def get_members(
         .run(as_dict=True)
     )
     for user in users:
+        user["full_name"] = _display_name(user)
         if not user.get("user_image"):
-            user["user_image"] = get_avatar_url(user["name"])
+            user["user_image"] = get_avatar_url(user["email"])
         user["is_admin"] = bool(user.get("is_admin"))
         user["enabled"] = bool(user.get("enabled"))
-        # Stored in system time; the API speaks UTC, like every other timestamp it returns.
         user["last_active"] = to_utc_z(user.get("last_active"))
 
     _attach_quotas(users)
@@ -689,7 +856,7 @@ def get_members(
 
 
 def _attach_quotas(users: list[dict]) -> None:
-    """Allotted quota and usage per listed account, one Suite Cloud call for the page; None when unknown."""
+    """Allotted quota and usage per listed account, one Mailroom call for the page; None when unknown."""
 
     for user in users:
         user["quota_gb"] = None
@@ -699,16 +866,15 @@ def _attach_quotas(users: list[dict]) -> None:
         return
     try:
         quotas = get_client().call("mail.accounts.get_quotas", emails=emails)
-    except Exception as e:
-        # The page lists its accounts without quotas; the refusal's message must not reach it.
+    except Exception:
         frappe.clear_last_message()
-        log_mail_error("Suite Cloud quota lookup failed", str(e))
+        log_mail_error("Mailroom quota lookup failed")
         return
     for user in users:
         quota = quotas.get(user.get("account"))
         if quota:
             allotted = quota.get("disk_quota_gb")
-            user["quota_gb"] = flt(allotted) if allotted is not None else None  # None: unknown, not unlimited
+            user["quota_gb"] = flt(allotted) if allotted is not None else None
             user["used_bytes"] = _bytes_or_none(quota.get("used_disk_bytes"))
 
 
@@ -770,31 +936,32 @@ def _address_ref(email: str) -> dict:
 
 @frappe.whitelist()
 def get_member(member_id: str) -> dict:
-    """The member with their account as Suite Cloud holds it.
+    """The member with their account as Mailroom holds it.
 
-    When the member has no account, or Suite Cloud cannot be reached, the account sections come
+    When the member has no account, or Mailroom cannot be reached, the account sections come
     back empty rather than failing the whole page.
     """
 
     check_admin_permission("view members")
-    check_member_target(member_id)  # the read half of what the write endpoints refuse
+    check_member_target(member_id)
 
     user = frappe.db.get_value(
         "User",
         member_id,
-        ["name", "full_name", "user_image", "last_active", "enabled", "creation"],
+        ["name", "email", "full_name", "user_image", "last_active", "enabled", "creation"],
         as_dict=True,
     )
     if not user:
         frappe.throw(_("Account not found"), frappe.DoesNotExistError)
 
     is_admin = bool(frappe.db.exists("Has Role", {"parent": member_id, "role": "Suite Admin"}))
+    full_name = _display_name(user)
     result = {
         "name": user.name,
-        "full_name": user.full_name,
-        "user_image": user.user_image or get_avatar_url(user.name),
-        "description": user.full_name,
-        # Both are stored in system time; the API speaks UTC.
+        "email": user.email,
+        "full_name": full_name,
+        "user_image": user.user_image or get_avatar_url(user.email),
+        "description": full_name,
         "last_active": to_utc_z(user.last_active),
         "joined_on": to_utc_z(user.creation),
         "enabled": bool(user.enabled),
@@ -831,7 +998,7 @@ def get_member(member_id: str) -> dict:
 @frappe.whitelist()
 def get_account_requests(
     search: str | None = None,
-    status: Literal["All", "Pending", "Accepted", "Expired"] = "All",
+    status: Literal["All", "Pending", "Accepted", "Expired", "Setup failed"] = "All",
     start: int = 0,
     page_length: int = DEFAULT_PAGE_LENGTH,
 ) -> dict:
@@ -839,17 +1006,25 @@ def get_account_requests(
     start, page_length = _paging(start, page_length)
 
     ACC_REQ = frappe.qb.DocType("Mail Account Request")
+    USER = frappe.qb.DocType("User")
+    failed = (ACC_REQ.is_verified == 0) & (ACC_REQ.send_invite == 0) & (IfNull(ACC_REQ.invited_by, "") != "")
     query = (
         frappe.qb.from_(ACC_REQ)
+        .left_join(USER)
+        .on(USER.name == ACC_REQ.invited_by)
         .select(
             ACC_REQ.name,
             ACC_REQ.account,
             ACC_REQ.is_admin,
             ACC_REQ.backup_email,
-            ACC_REQ.invited_by,
+            Case()
+            .when(ACC_REQ.invited_by.isin(frappe.STANDARD_USERS), ACC_REQ.invited_by)
+            .else_(Coalesce(NullIf(USER.email, ""), ACC_REQ.invited_by))
+            .as_("invited_by"),
             ACC_REQ.is_verified,
             Case()
             .when(ACC_REQ.is_verified == 1, "Accepted")
+            .when(failed, "Setup failed")
             .when(ACC_REQ.expires_at <= frappe.utils.now(), "Expired")
             .else_("Pending")
             .as_("status"),
@@ -858,12 +1033,14 @@ def get_account_requests(
     )
     if search:
         query = query.where(ACC_REQ.account.like(f"%{search}%"))
-    if status == "Pending":
-        query = query.where((ACC_REQ.is_verified == 0) & (ACC_REQ.expires_at > frappe.utils.now()))
+    if status == "Setup failed":
+        query = query.where(failed)
     elif status == "Accepted":
         query = query.where(ACC_REQ.is_verified == 1)
+    elif status == "Pending":
+        query = query.where(~failed & (ACC_REQ.is_verified == 0) & (ACC_REQ.expires_at > frappe.utils.now()))
     elif status == "Expired":
-        query = query.where((ACC_REQ.is_verified == 0) & (ACC_REQ.expires_at <= frappe.utils.now()))
+        query = query.where(~failed & (ACC_REQ.is_verified == 0) & (ACC_REQ.expires_at <= frappe.utils.now()))
     total = frappe.qb.from_(query.as_("requests")).select(Count("*")).run()[0][0]
     return {"items": query.limit(page_length).offset(start).run(as_dict=True), "total": total}
 
@@ -872,61 +1049,80 @@ def get_account_requests(
 def delete_account_requests(names: list) -> None:
     check_admin_permission("delete account requests", names)
     for name in names:
+        if frappe.db.get_value("Mail Account Request", name, "suite_user"):
+            frappe.throw(
+                _(
+                    "Keep the creation request until the partially created Mail account has been recovered or deleted"
+                )
+            )
         frappe.delete_doc("Mail Account Request", name)
 
 
 @frappe.whitelist(methods=["POST"])
-def delete_members(names: list) -> None:
-    user = check_admin_permission("delete members", names)
-    if user in names:
-        frappe.throw(_("You cannot delete your own account."))
-    for name in names:
-        check_member_target(name)
-        frappe.delete_doc("User", name)
+def delete_members(names: list, confirmation: str = "") -> dict:
+    """Delete one disabled member's mailbox, never its Suite User (§4.3)."""
+    check_admin_permission("delete Mail account", names)
+    if not isinstance(names, list) or len(names) != 1:
+        frappe.throw(_("Delete one Mail account at a time with its address confirmation"))
+    from suite.mail import administer_account
+
+    return administer_account("delete", user=names[0], confirmation=confirmation)
 
 
 @frappe.whitelist(methods=["POST"])
-def disable_members(names: list) -> None:
-    user = check_admin_permission("disable members", names)
-    if user in names:
-        frappe.throw(_("You cannot disable your own account."))
-    for name in names:
-        check_member_target(name)
-        member = frappe.get_doc("User", name)
-        if not member.enabled:
-            continue
-        member.enabled = 0
-        member.save(ignore_permissions=True)
+def disable_members(names: list[str]) -> list[dict]:
+    check_admin_permission("disable members", names)
+    return _set_members_enabled(names, enabled=False)
 
 
 @frappe.whitelist(methods=["POST"])
-def enable_members(names: list) -> None:
+def enable_members(names: list[str]) -> list[dict]:
     check_admin_permission("enable members", names)
-    for name in names:
-        check_member_target(name)
-        member = frappe.get_doc("User", name)
-        if member.enabled:
-            continue
-        member.enabled = 1
-        member.save(ignore_permissions=True)
+    return _set_members_enabled(names, enabled=True)
+
+
+def _set_members_enabled(names: list[str], *, enabled: bool) -> list[dict]:
+    """Keep successful lifecycle changes when another target fails (§6.2)."""
+    from uuid import uuid4
+
+    from suite.suite_core.administration import update_user
+    from suite.suite_core.audit import record
+
+    results = []
+    for name in dict.fromkeys(names):
+        savepoint = f"member_status_{uuid4().hex}"
+        frappe.db.savepoint(savepoint)
+        messages = len(frappe.local.message_log or [])
+        try:
+            check_member_target(name)
+            update_user(name, enabled=enabled)
+        except frappe.QueryDeadlockError:
+            raise
+        except Exception:
+            frappe.db.rollback(save_point=savepoint)
+            del frappe.local.message_log[messages:]
+            error = (
+                _("User could not be reactivated. Check Mail setup and provider access, then retry.")
+                if enabled
+                else _("User could not be disabled. Check Admin safeguards and provider access, then retry.")
+            )
+            record("users.update", name, "failed")
+            results.append({"user": name, "success": False, "error": error})
+        else:
+            results.append({"user": name, "success": True, "error": None})
+    return results
 
 
 @frappe.whitelist(methods=["POST"])
 @dynamic_rate_limit()
 def change_member_password(member_id: str, new_password: str) -> None:
-    """Saving the User with ``new_password`` triggers the update_account_password hook, which
-    propagates the new password to the member's mail account."""
+    """Refused: an admin replaces a member's password with a one-time temporary one instead."""
 
     user = check_admin_permission("change member password", member_id)
     if member_id == user:
-        # One's own password changes through the flow that asks for the current one.
         frappe.throw(_("Change your own password from your account settings."), frappe.PermissionError)
     check_member_target(member_id)
-    if not new_password:
-        frappe.throw(_("New password is required."))
-    member = frappe.get_doc("User", member_id)
-    member.new_password = new_password
-    member.save(ignore_permissions=True)
+    frappe.throw(_("Use Replace temporary password to issue a generated one-time credential"))
 
 
 def _require_member_account(member_id: str) -> str:
@@ -958,9 +1154,16 @@ def update_member(
 
     check_admin_permission("update members", member_id)
     check_member_target(member_id)
+    if quota_gb not in (None, 0):
+        frappe.throw(_("Mail has no storage quota. Set a combined personal cap in Storage instead."))
 
     member = frappe.get_doc("User", member_id)
     if role is not None:
+        from suite.suite_core.administration import guard_user_change
+
+        if role not in ("admin", "user"):
+            frappe.throw(_("Choose Admin or Member"))
+        guard_user_change(member_id, is_admin=role == "admin")
         if role == "admin":
             member.append_roles("Suite Admin")
         else:
@@ -972,14 +1175,16 @@ def update_member(
         member.last_name = last or None
     member.save(ignore_permissions=True)
 
+    from suite.api.account import forget_logged_in_users
+
+    forget_logged_in_users()
+
     email = get_account_email(member_id)
     if not email:
         return
     changes = {}
     if description:
         changes["display_name"] = description
-    if quota_gb is not None:
-        changes["disk_quota_gb"] = flt(quota_gb)
     if locale is not None:
         changes["locale"] = locale or ""
     if time_zone is not None:
@@ -987,8 +1192,6 @@ def update_member(
     if changes:
         get_client().call("mail.accounts.update_account", email=email, **changes)
 
-
-# --- receiving (accounts and groups alike) ----------------------------------------------------------
 
 _RECEIVING_CALLS = {"accounts": "update_account", "groups": "update_group"}
 
@@ -998,8 +1201,7 @@ def _set_receiving_enabled(kind: str, email_id: str, enabled: bool) -> None:
         f"mail.{kind}.{_RECEIVING_CALLS[kind]}", email=email_id, disable_receiving=not enabled
     )
     if bool(updated.get("disable_receiving")) == enabled:
-        # A Suite Cloud older than the option drops it unseen and answers as if all went well.
-        frappe.throw(_("Suite Cloud cannot change whether an address receives mail yet."))
+        frappe.throw(_("Changing whether an address receives mail is not supported yet."))
 
 
 @frappe.whitelist(methods=["POST"])
@@ -1014,11 +1216,6 @@ def set_member_receiving_enabled(member_id: str, enabled: bool) -> None:
     _set_receiving_enabled("accounts", _require_member_account(member_id), enabled)
 
 
-# --- aliases (accounts, groups and lists alike) ------------------------------------------------------
-
-
-# Suite Cloud changes one alias at a time under a row lock, so two admins editing the same
-# object never drop each other's rows.
 def _add_alias(kind: str, email_id: str, alias: str, description: str | None) -> None:
     alias = (alias or "").strip().lower()
     validate_email_address(alias, throw=True)
@@ -1062,9 +1259,6 @@ def set_member_email_enabled(member_id: str, email: str, enabled: int) -> None:
     _set_alias_enabled("accounts", _require_member_account(member_id), email, bool(cint(enabled)))
 
 
-# --- membership ----------------------------------------------------------------------------------------
-
-
 @frappe.whitelist(methods=["POST"])
 def add_member_to_groups(member_id: str, group_ids: list) -> None:
     check_admin_permission("update members", member_id)
@@ -1102,9 +1296,6 @@ def remove_member_from_mailing_list(member_id: str, list_id: str) -> None:
     get_client().call("mail.mailing_lists.remove_recipients", email=list_id, recipients=addresses)
 
 
-# --- helpers ----------------------------------------------------------------------------------------------
-
-
 def _listify(value) -> list:
     if value is None:
         return []
@@ -1136,7 +1327,7 @@ def _search(rows: list[dict], search: str | None, fields: tuple[str, ...]) -> li
 
 @frappe.whitelist()
 def get_accounts(search: str | None = None, limit: int = PICKER_PAGE) -> list[dict]:
-    """The accounts matching ``search``, for pickers; a short page, searched on Suite Cloud."""
+    """The accounts matching ``search``, for pickers; a short page, searched in Mailroom."""
 
     check_admin_permission("view accounts")
     page = get_client().call(
@@ -1173,13 +1364,27 @@ def get_groups(search: str | None = None, start: int = 0, page_length: int = DEF
 def get_group(group_id: str) -> dict:
     check_admin_permission("view groups")
     group = get_client().call("mail.groups.get_group", email=group_id)
+    members = group.get("members") or []
+    users = {
+        username.lower(): user
+        for username, user in (
+            frappe.get_all(
+                "User Settings",
+                filters={"username": ("in", members)},
+                fields=["username", "user"],
+                as_list=True,
+            )
+            if members
+            else ()
+        )
+    }
     return {
         **_group_row(group),
         "email_addresses": _email_addresses(
             group["email"], group.get("description"), group.get("aliases") or []
         ),
-        "members": [_address_ref(m) for m in group.get("members") or []],
-        "quota": _quota_usage(group),  # the group detail asks the cluster for usage
+        "members": [{**_address_ref(m), "user": users.get(m.lower())} for m in members],
+        "quota": _quota_usage(group),
     }
 
 
@@ -1198,30 +1403,29 @@ def add_group(
 
     email = f"{name}@{domain}"
     check_admin_permission("add groups", email)
+    if quota_gb not in (None, 0):
+        frappe.throw(_("Group Mail storage is unlimited"))
     group = get_client().call(
         "mail.groups.create_group",
         email=email,
         description=description,
         members=_listify(members) or None,
-        disk_quota_gb=flt(quota_gb) or None,  # unset or 0: no disk limit
         disable_receiving=bool(disable_receiving) or None,
     )
     if disable_receiving and not group.get("disable_receiving"):
-        # A Suite Cloud older than the option drops it unseen and hands back an ordinary group,
-        # which would take the very mail this one was asked not to receive.
         get_client().call("mail.groups.delete_group", email=group["email"])
-        frappe.throw(_("Suite Cloud cannot create groups with receiving disabled yet."))
+        frappe.throw(_("Groups with receiving disabled are not supported yet."))
     return group["email"]
 
 
 @frappe.whitelist(methods=["POST"])
 def update_group(group_id: str, description: str | None = None, quota_gb: float | None = None) -> None:
     check_admin_permission("update groups", group_id)
+    if quota_gb not in (None, 0):
+        frappe.throw(_("Group Mail storage is unlimited"))
     changes = {}
     if description is not None:
         changes["description"] = description
-    if quota_gb is not None:
-        changes["disk_quota_gb"] = flt(quota_gb)
     if changes:
         get_client().call("mail.groups.update_group", email=group_id, **changes)
 
@@ -1279,7 +1483,80 @@ def delete_groups(ids: list) -> None:
         get_client().call("mail.groups.delete_group", email=group_id)
 
 
-# --- mailing lists ----------------------------------------------------------------------------------------------
+@frappe.whitelist(methods=["POST"])
+@dynamic_rate_limit()
+def convert_group_to_member(group_id: str, first_name: str, last_name: str | None = None) -> dict:
+    """Replaces a group with a member's Mail account at the same addresses, created right away.
+
+    The group's mail and its members' access are deleted with it. The member starts as a Member
+    with a one-time temporary password, as add_member creates one without an invitation. The
+    creation request is written first, so an address it refuses leaves the group as it was.
+    """
+
+    check_admin_permission("convert groups to Mail accounts", group_id)
+    from suite.suite_core.storage import state
+
+    first_name = (first_name or "").strip()
+    if not first_name:
+        frappe.throw(_("First name is required to create an account right away"))
+    state(lock=True)
+    group = get_client().call("mail.groups.get_group", email=group_id)
+    if frappe.db.exists("Mail Account Request", {"account": group["email"], "is_verified": 0}):
+        frappe.throw(
+            _("This address has an existing creation request. Remove it before converting the group.")
+        )
+    account_request = frappe.new_doc("Mail Account Request")
+    account_request.account = group["email"]
+    account_request.aliases = "\n".join(alias["email"] for alias in group.get("aliases") or [])
+    account_request.is_admin = 0
+    account_request.send_invite = 0
+    account_request.disable_receiving = cint(group.get("disable_receiving"))
+    account_request.invited_by = frappe.session.user
+    account_request.first_name = first_name
+    account_request.last_name = last_name
+    account_request.insert(ignore_permissions=True)
+    get_client().call("mail.groups.delete_group", email=group["email"])
+    return create_account_now(account_request, first_name, last_name, None, None)
+
+
+@frappe.whitelist(methods=["POST"])
+@dynamic_rate_limit()
+def convert_member_to_group(member_id: str, confirmation: str) -> dict:
+    """Replaces a disabled member's Mail account with a group at the same addresses.
+
+    The account goes as delete_members takes it: its mail is deleted and the Suite user stays.
+    A group that cannot be created once the account is gone is an outcome, not an error: the
+    deletion is kept, and the admin adds the group by hand.
+    """
+
+    check_admin_permission("convert Mail accounts to groups", member_id)
+    from suite.mail import administer_account
+
+    email = _require_member_account(member_id)
+    account = get_client().call("mail.accounts.get_account", email=email)
+    result = administer_account("delete", user=member_id, confirmation=confirmation)
+    if not result["success"]:
+        return result
+    printed = len(frappe.local.message_log)
+    try:
+        get_client().call(
+            "mail.groups.create_group",
+            email=email,
+            description=account.get("display_name"),
+            aliases=account.get("aliases") or None,
+            disable_receiving=bool(account.get("disable_receiving")) or None,
+        )
+    except Exception:
+        log_mail_error(f"Group creation failed for {email}", frappe.get_traceback())
+        del frappe.local.message_log[printed:]
+        return {
+            **result,
+            "success": False,
+            "error": _(
+                "The Mail account was deleted, but the group could not be created. Add it from Groups."
+            ),
+        }
+    return result
 
 
 def _list_row(mailing_list: dict) -> dict:
@@ -1333,7 +1610,7 @@ def get_mailing_list(list_id: str, start: int = 0, limit: int = 200, search: str
 def get_mailing_list_recipients(
     list_id: str, search: str | None = None, start: int = 0, page_length: int = DEFAULT_PAGE_LENGTH
 ) -> dict:
-    """One page of a list's recipients, searched and paged on Suite Cloud."""
+    """One page of a list's recipients, searched and paged in Mailroom."""
 
     check_admin_permission("view mailing lists")
     start, page_length = _paging(start, page_length)
@@ -1414,16 +1691,13 @@ def delete_mailing_lists(ids: list) -> None:
         get_client().call("mail.mailing_lists.delete_mailing_list", email=list_id)
 
 
-# --- overview ------------------------------------------------------------------------------------------------------
-
-
 @frappe.whitelist()
 def get_overview() -> dict:
     """Counts for the dashboard landing page.
 
-    The member figures are local; the directory counts come from Suite Cloud in one call and
-    degrade to ``None`` when it cannot be reached, so one unreachable subsystem doesn't blank the
-    whole page.
+    The member figures are local; the directory counts come from Mailroom and the customer's
+    details from Suite Cloud. Each degrades to ``None`` on its own, so one unreachable subsystem
+    doesn't blank the whole page.
     """
 
     check_admin_permission("view overview")
@@ -1447,25 +1721,22 @@ def get_overview() -> dict:
         overview["invites"] = invites
         overview["pending_invites"] = invites["pending"]
 
+    mail: dict = {}
     with suppress(Exception):
-        site = get_client().call("tenant.ping")
-        usage = site.get("usage") or {}
-        limits = site.get("limits") or {}
+        mail = get_client().call("tenant.ping")
+        usage = mail.get("usage") or {}
         overview["domains"] = usage.get("domains")
         overview["groups"] = usage.get("groups")
         overview["mailing_lists"] = usage.get("mailing_lists")
-        overview["limits"] = limits
-        overview["storage"] = {
-            "used_bytes": _bytes_or_none(usage.get("used_disk_bytes")),
-            "max_gb": limits.get("max_disk_gb"),
-        }
-        overview["site"] = {
-            k: site.get(k)
-            for k in ("tenant", "title", "status", "cluster", "mail_hostname", "jmap_url", "contact_email")
-        }
+
+    customer: dict = {}
+    with suppress(Exception):
+        customer = suite_cloud.get_client().call("tenant.ping")
+
+    if mail or customer:
+        overview |= _site_overview(customer, mail)
 
     with suppress(Exception):
-        # Domains that are not sending or receiving: the admin's first job on a fresh site.
         overview["domains_needing_attention"] = [
             {"name": row["name"], "status": row["status"], "last_verified_at": row["last_verified_at"]}
             for row in (_domain_row(d) for d in get_site_domains())
@@ -1482,7 +1753,27 @@ def get_overview() -> dict:
     return overview
 
 
-RECENT_ACCOUNTS = 6  # matches the six rows of the Mail Service panel beside it
+def _site_overview(customer: dict, mail: dict) -> dict:
+    """Suite Cloud's storage allowance covers Drive as well as Mail, so it is not Mailroom's limit."""
+
+    max_gb = (customer.get("limits") or {}).get("max_disk_gb")
+    limits = {k: v for k, v in (mail.get("limits") or {}).items() if k != "max_disk_gb"}
+    if max_gb is not None:
+        limits["max_disk_gb"] = max_gb
+    return {
+        "limits": limits,
+        "storage": {
+            "used_bytes": _bytes_or_none((mail.get("usage") or {}).get("used_disk_bytes")),
+            "max_gb": max_gb,
+        },
+        "site": {
+            **{field: customer.get(field) for field in ("tenant", "title", "status", "contact_email")},
+            **{field: mail.get(field) for field in ("cluster", "mail_hostname", "jmap_url")},
+        },
+    }
+
+
+RECENT_ACCOUNTS = 6
 
 
 def _member_count() -> int:
@@ -1515,14 +1806,22 @@ def _disabled_accounts() -> list[dict]:
 
     USER = frappe.qb.DocType("User")
     USER_SETTINGS = frappe.qb.DocType("User Settings")
-    return (
+    rows = (
         frappe.qb.from_(USER)
         .join(USER_SETTINGS)
         .on(USER.name == USER_SETTINGS.user)
-        .select(USER.name, USER.full_name)
+        .select(USER.name, USER.email, USER.full_name)
         .where((IfNull(USER_SETTINGS.username, "") != "") & (USER.enabled == 0))
         .orderby(USER.name, order=Order.asc)
     ).run(as_dict=True)
+    for row in rows:
+        row["full_name"] = _display_name(row)
+    return rows
+
+
+def _display_name(user: dict) -> str:
+    """A member's full name, else their email, else their user ID."""
+    return user.get("full_name") or user.get("email") or user["name"]
 
 
 def _recent_accounts(limit: int) -> list[dict]:
@@ -1534,13 +1833,14 @@ def _recent_accounts(limit: int) -> list[dict]:
         frappe.qb.from_(USER)
         .join(USER_SETTINGS)
         .on(USER.name == USER_SETTINGS.user)
-        .select(USER.name, USER.full_name, USER.user_image, USER.enabled, USER.creation)
+        .select(USER.name, USER.email, USER.full_name, USER.user_image, USER.enabled, USER.creation)
         .where(IfNull(USER_SETTINGS.username, "") != "")
         .orderby(USER.creation, order=Order.desc)
         .limit(limit)
     ).run(as_dict=True)
     for row in rows:
-        row["user_image"] = row.get("user_image") or get_avatar_url(row["name"])
+        row["full_name"] = _display_name(row)
+        row["user_image"] = row.get("user_image") or get_avatar_url(row["email"])
         row["enabled"] = bool(row["enabled"])
         row["joined_on"] = to_utc_z(row.pop("creation"))
     return rows

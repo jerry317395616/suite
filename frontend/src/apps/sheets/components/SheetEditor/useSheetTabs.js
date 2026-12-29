@@ -1,158 +1,180 @@
 import { ref } from 'vue'
 
-// getGrid is a getter fn () => grid. onSwitch is called after every sheet switch
-// so the caller can repopulate canvas data for the new sheet.
-// extras: additional engines with renameSheet/duplicateSheet/deleteSheet/reorderSheets
-export function useSheetTabs({ sheet, formats, extras = [], getGrid, activeCell, formulaValue, refreshActiveFormat, onSwitch }) {
-  const sheetNames   = ref(sheet.getSheetNames())
-  const currentSheet = ref(sheet.getCurrentSheet())
+export function useSheetTabs({
+  names,
+  run,
+  currentSheet,
+  formats,
+  extras = [],
+  getGrid,
+  activeCell,
+  showInput,
+  refreshActiveFormat,
+  onSwitch,
+  isLoading,
+  shareCursor,
+  returnTo,
+  settled,
+}) {
+  const sheetNames = ref(names())
+  const _added = new Set()
 
-  // Per-sheet view-state cache. Freeze, hidden rows/cols, column widths, row
-  // heights, total rows/cols and zoom are all sheet-local in Google Sheets —
-  // before this cache existed, switching to Sheet2 inherited Sheet1's freeze,
-  // hidden state, column widths, etc. because the canvas only holds one set.
-  // Populated lazily as each sheet is visited (so an as-yet-unseen sheet
-  // restores from defaults rather than the previous sheet's chrome) and
-  // persisted whole via viewSnapshot / viewRestore.
   const _viewBySheet = {}
 
   function _captureCurrentView() {
     const cs = currentSheet.value
-    // Skip if the cached "current" name no longer exists in the engine
-    // (e.g. deleteSheet just removed it) — otherwise we'd resurrect dead
-    // entries with stale grid state on every subsequent switch.
-    if (!cs || !sheet.getSheetNames().includes(cs)) return
+    if (!cs || !sheetNames.value.includes(cs)) return
     const snap = getGrid()?.viewSnapshot?.()
     if (snap) _viewBySheet[cs] = snap
   }
 
-  function _applyViewFor(name) {
+  function _applyViewFor(name, opts) {
     const grid = getGrid()
     if (!grid) return
-    // Pass through either the cached snap or {} so the grid resets every
-    // view-state field to its default — the grid's viewRestore is fully
-    // overwrite-based (it clears colW/rowH/hiddenRows/etc. before applying).
-    grid.viewRestore?.(_viewBySheet[name] || {})
+    grid.viewRestore?.(_viewBySheet[name] || {}, opts)
   }
 
-  // preserveEdit: keep activeCell + formulaValue + grid selection intact —
-  // used by the cross-sheet picker so a tab click during an active formula
-  // edit doesn't wipe the in-progress formula. Caller is responsible for
-  // tracking the "home" sheet/cell and writing the formula back there on
-  // commit.
+  function _selection() {
+    return JSON.stringify(getGrid()?.getSelection?.() ?? null)
+  }
+
+  function _isMoved() {
+    const { r0, c0, r1, c1 } = getGrid()?.getSelection?.() ?? {}
+    return !!(r0 || c0 || r1 || c1)
+  }
+
   function switchSheet(name, { preserveEdit = false } = {}) {
-    // Stamp the outgoing sheet's view into the cache BEFORE clearAll so
-    // freeze / hidden / col widths / etc. come back the next time the user
-    // returns to this tab.
     _captureCurrentView()
-    getGrid()?.clearAll()
-    sheet.switchSheet(name)
-    currentSheet.value = sheet.getCurrentSheet()
-    _applyViewFor(currentSheet.value)
+    getGrid()?.clearAll({ keepEdit: preserveEdit })
+    currentSheet.value = name
+    const isKeeping = !preserveEdit && !!isLoading?.()
+    const was = _selection()
+    _applyViewFor(name, isKeeping ? { sameSheet: true } : undefined)
     if (!preserveEdit) {
-      activeCell.value   = 'A1'
-      formulaValue.value = sheet.getCell('A1')
-      getGrid()?.moveTo(0, 0)
+      const kept = isKeeping ? getGrid()?.getActiveCell() : null
+      activeCell.value = kept || 'A1'
+      showInput(kept || 'A1')
+      if (!kept) getGrid()?.moveTo(0, 0)
     }
     refreshActiveFormat()
     onSwitch?.()
+    if (isKeeping && _selection() === was && _isMoved()) shareCursor?.()
   }
 
-  // name is optional: callers normally let us auto-name the next sheet, but
-  // undo/redo passes an explicit name to recreate the exact sheet it removed.
+  function _freeName(name, from) {
+    const taken = new Set(sheetNames.value)
+    let n = from
+    while (taken.has(name(n))) n++
+    return name(n)
+  }
+
+  function _keepUntilSettled(name) {
+    if (!settled) return
+    _added.add(name)
+    void settled().then(() => {
+      _added.delete(name)
+      syncNames()
+    })
+  }
+
   function addSheet(name) {
-    name = name || ('Sheet' + (sheet.getSheetNames().length + 1))
-    sheet.addSheet(name)
-    sheetNames.value = sheet.getSheetNames()
+    name = name || _freeName((n) => `Sheet${n}`, sheetNames.value.length + 1)
+    run('addSheet', { name })
+    sheetNames.value = [...sheetNames.value, name]
     switchSheet(name)
+    _keepUntilSettled(name)
     return name
   }
 
-  // Returns true on success, false on collision / invalid name.
   function renameSheet(oldName, newName) {
     newName = (newName || '').trim()
-    if (!newName) return false
-    if (sheet.getSheetNames().includes(newName) && newName !== oldName) return false
-    const ok = sheet.renameSheet(oldName, newName)
-    if (!ok) return false
+    if (!newName || !sheetNames.value.includes(oldName)) return false
+    if (newName === oldName) return true
+    if (sheetNames.value.includes(newName)) return false
+    run('renameSheet', { sheet: oldName, name: newName })
     if (_viewBySheet[oldName] != null) {
       _viewBySheet[newName] = _viewBySheet[oldName]
       delete _viewBySheet[oldName]
     }
     formats?.renameSheet(oldName, newName)
-    extras.forEach(e => e?.renameSheet?.(oldName, newName))
-    sheetNames.value   = sheet.getSheetNames()
-    currentSheet.value = sheet.getCurrentSheet()
+    extras.forEach((e) => e?.renameSheet?.(oldName, newName))
+    sheetNames.value = sheetNames.value.map((n) => (n === oldName ? newName : n))
+    if (currentSheet.value === oldName) {
+      currentSheet.value = newName
+      _keepUntilSettled(newName)
+    }
     return true
   }
 
   function duplicateSheet(srcName) {
-    const existing = sheet.getSheetNames()
-    let copy = `${srcName} copy`
-    let n = 1
-    while (existing.includes(copy)) { n++; copy = `${srcName} copy ${n}` }
-    sheet.duplicateSheet(srcName, copy)
-    // Inherit the source's view (freeze, widths, hidden, ...) onto the copy.
-    // When srcName is the currently-active sheet, the live grid state is the
-    // freshest snapshot — capture it first so the cache is up to date before
-    // we clone.
-    if (srcName === sheet.getCurrentSheet()) _captureCurrentView()
+    const copy = _freeName((n) => (n === 1 ? `${srcName} copy` : `${srcName} copy ${n}`), 1)
+    run('duplicateSheet', { sheet: srcName, name: copy })
+    if (srcName === currentSheet.value) _captureCurrentView()
     if (_viewBySheet[srcName]) {
       _viewBySheet[copy] = JSON.parse(JSON.stringify(_viewBySheet[srcName]))
     }
     formats?.duplicateSheet(srcName, copy)
-    extras.forEach(e => e?.duplicateSheet?.(srcName, copy))
-    sheetNames.value = sheet.getSheetNames()
+    extras.forEach((e) => e?.duplicateSheet?.(srcName, copy))
+    const at = sheetNames.value.indexOf(srcName) + 1
+    sheetNames.value = [...sheetNames.value.slice(0, at), copy, ...sheetNames.value.slice(at)]
     switchSheet(copy)
+    _keepUntilSettled(copy)
     return copy
   }
 
   function deleteSheet(name) {
-    if (sheet.getSheetNames().length <= 1) return false
-    const wasCurrent = sheet.getCurrentSheet() === name
-    const ok = sheet.deleteSheet(name)
-    if (!ok) return false
+    if (sheetNames.value.length <= 1 || !sheetNames.value.includes(name)) return false
+    const wasCurrent = currentSheet.value === name
+    run('deleteSheet', { sheet: name })
     delete _viewBySheet[name]
     formats?.deleteSheet(name)
-    extras.forEach(e => e?.deleteSheet?.(name))
-    sheetNames.value = sheet.getSheetNames()
-    if (wasCurrent) switchSheet(sheet.getCurrentSheet())
-    else            currentSheet.value = sheet.getCurrentSheet()
+    extras.forEach((e) => e?.deleteSheet?.(name))
+    sheetNames.value = sheetNames.value.filter((n) => n !== name)
+    if (wasCurrent) switchSheet(sheetNames.value[0])
     return true
   }
 
+  function clearLooks(name) {
+    delete _viewBySheet[name]
+    formats?.clearSheet(name)
+    extras.forEach((e) => e?.deleteSheet?.(name))
+    if (name === currentSheet.value) _applyViewFor(name, { sameSheet: true })
+  }
+
   function reorderSheets(orderedNames) {
-    sheet.reorderSheets(orderedNames)
+    const order = [...sheetNames.value]
+    orderedNames.forEach((name, i) => {
+      const from = order.indexOf(name)
+      if (from < 0 || from === i) return
+      run('moveSheet', { sheet: name, index: i })
+      order.splice(from, 1)
+      order.splice(i, 0, name)
+    })
     formats?.reorderSheets(orderedNames)
-    extras.forEach(e => e?.reorderSheets?.(orderedNames))
-    sheetNames.value = sheet.getSheetNames()
+    extras.forEach((e) => e?.reorderSheets?.(orderedNames))
+    sheetNames.value = order
   }
 
   function syncNames() {
-    sheetNames.value   = sheet.getSheetNames()
-    currentSheet.value = sheet.getCurrentSheet()
+    const next = names()
+    if (_added.has(currentSheet.value) && !next.includes(currentSheet.value)) return
+    sheetNames.value = next
+    if (!sheetNames.value.includes(currentSheet.value)) {
+      const back = returnTo?.(currentSheet.value)
+      switchSheet(back && sheetNames.value.includes(back) ? back : sheetNames.value[0])
+    } else if (isLoading?.() && _isMoved()) shareCursor?.()
   }
 
-  // Snapshot the whole per-sheet view map (stamping the active sheet first
-  // so the live grid state lands in the cache before we clone). Used by the
-  // persistence layer instead of grid.viewSnapshot() directly.
   function viewSnapshot() {
     _captureCurrentView()
     return JSON.parse(JSON.stringify(_viewBySheet))
   }
 
-  // Restore the whole per-sheet view map AND apply the currently-active
-  // sheet's view to the live grid.
-  //
-  // Back-compat: old docs persisted a single flat view object ({colW, rowH,
-  // freezeRows, ...}) rather than a per-sheet map. Detect the legacy shape by
-  // the presence of a known top-level field and apply it to the current sheet
-  // only — historically the only sheet whose view was preserved anyway.
   function viewRestore(snap) {
     for (const k of Object.keys(_viewBySheet)) delete _viewBySheet[k]
-    const active = sheet.getCurrentSheet()
+    const active = currentSheet.value
     if (!snap) {
-      _applyViewFor(active)
+      _applyViewFor(active, { sameSheet: true, keepFits: true, keepFilter: true })
       return
     }
     const isLegacy = 'colW' in snap || 'rowH' in snap || 'freezeRows' in snap
@@ -161,13 +183,21 @@ export function useSheetTabs({ sheet, formats, extras = [], getGrid, activeCell,
     } else {
       Object.assign(_viewBySheet, JSON.parse(JSON.stringify(snap)))
     }
-    _applyViewFor(active)
+    _applyViewFor(active, { sameSheet: true, keepFits: true, keepFilter: true })
   }
 
   return {
-    sheetNames, currentSheet,
-    switchSheet, addSheet, renameSheet, duplicateSheet, deleteSheet, reorderSheets,
+    sheetNames,
+    currentSheet,
+    switchSheet,
+    addSheet,
+    renameSheet,
+    duplicateSheet,
+    deleteSheet,
+    clearLooks,
+    reorderSheets,
     syncNames,
-    viewSnapshot, viewRestore,
+    viewSnapshot,
+    viewRestore,
   }
 }

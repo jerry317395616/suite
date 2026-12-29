@@ -1,1678 +1,1441 @@
 <template>
-	<!-- Header -->
-	<!-- hidden on mobile: the tab bar's morphing Mail tab carries the folder name, and
-	     the header's actions live in the bar/FAB. Hidden (not v-if) so HeaderActions'
-	     modals stay mounted for the views' v-model bindings. -->
-	<header class="hidden items-center justify-between border-b px-3 py-2.5 sm:flex sm:px-5">
-		<div class="flex items-center space-x-2">
-			<!-- -ml-0.5 cancels the crumb's own padding so the title sits on the px-5 axis -->
-			<Breadcrumbs
-				class="-ml-0.5"
-				:items="[
-					{
-						label: mailboxName,
-						route: { name: 'mail-mailbox', params: { accountId, mailbox } },
-					},
-				]"
-			/>
-		</div>
-		<HeaderActions />
-	</header>
+  <PageHeader class="hidden sm:flex">
+    <div class="flex h-12 min-w-0 flex-1 items-center space-x-2 py-2.5">
+      <Breadcrumbs
+        v-if="!inboxTab"
+        class="-ml-0.5"
+        :items="[
+          {
+            label: mailboxName,
+            route: { name: 'mail-mailbox', params: { accountId, mailbox: mailboxInUrl() } },
+          },
+        ]"
+      />
+      <InboxHeaderTabs
+        v-else
+        class="-my-2.5 min-w-0 self-stretch"
+        :tabs="byLatestMail(inboxTabs, categoryCards)"
+        :active="inboxTab"
+        :route-for="routeForTab"
+      />
+    </div>
+    <div class="flex h-12 shrink-0 items-center py-2.5">
+      <HeaderActions view-menu :inbox="mailbox === store.mailboxIds.inbox" />
+    </div>
+  </PageHeader>
 
-	<!-- Unscreened-thread nudge on the inbox, mirroring the trash/junk info bar: shown while Hey-style
-	     screening is on and threads are waiting to be screened. -->
-	<div v-if="showScreenerBanner" class="flex items-center space-x-1 border-b py-2.5 px-5">
-		<!-- w-4 wrapper centers the dot on the checkbox column below (checkbox is w-4) -->
-		<span class="mr-1 flex w-4 shrink-0 justify-center">
-			<span class="bg-blue-500 inline-block h-2 w-2 rounded-full" />
-		</span>
-		<span class="text-ink-gray-5">{{ screenerBanner.before
-		}}<span class="font-medium text-ink-gray-8">{{ screenerBanner.phrase }}</span>{{ screenerBanner.after }}</span>
-		<Button :label="__('Review Now')" variant="ghost" @click="goToScreener" />
-	</div>
+  <div v-if="showDeleteBanner && !isMobile" class="space-x-1 border-b px-3 py-2.5 sm:px-5">
+    <span class="text-ink-gray-5">
+      {{ __('Items in this folder will be automatically deleted after 30 days.') }}
+    </span>
+    <Button
+      :label="__('Empty {0}', [mailboxName])"
+      variant="ghost"
+      theme="red"
+      @click="showEmptyMailbox = true"
+    />
+  </div>
 
-	<!-- On mobile this banner renders below the title header instead (inside the mobile
-	     header block) — above it, it read as page chrome sitting on top of the title. -->
-	<div v-if="showDeleteBanner && !isMobile" class="space-x-1 border-b px-3 py-2.5 sm:px-5">
-		<span class="text-ink-gray-5">
-			{{ __('Items in this mailbox will be automatically deleted after 30 days.') }}
-		</span>
-		<Button :label="__('Delete Now')" variant="ghost" @click="showEmptyMailbox = true" />
-	</div>
+  <div
+    class="relative flex max-sm:min-h-0 max-sm:flex-1 max-sm:!h-auto"
+    :class="showDeleteBanner ? 'h-[calc(100dvh-6.125rem)]' : 'h-[calc(100dvh-3.0625rem)]'"
+  >
+    <template v-if="listFramed">
+      <ThreadPane
+        :thread-open="!!threadID"
+        @touch-start="onThreadTouchStart"
+        @touch-move="onThreadTouchMove"
+        @touch-end="onThreadTouchEnd"
+        @touch-cancel="onThreadTouchCancel"
+      >
+        <template #list>
+          <SearchResultsHeader v-if="mailbox === 'search' && !isMobile" />
+          <PhoneSearchBar
+            v-if="mailbox === 'search' && isMobile"
+            ref="phoneSearch"
+            :count="searchCount"
+          />
 
-	<!-- Mobile sizes by flex (the dvh calcs assume desktop chrome and overshoot
-	     once the tab bar exists, making the outer container scroll too). -->
-	<div
-		class="relative flex max-sm:min-h-0 max-sm:flex-1 max-sm:!h-auto"
-		:class="
-			showDeleteBanner || showScreenerBanner
-				? 'h-[calc(100dvh-6.125rem)]'
-				: 'h-[calc(100dvh-3.0625rem)]'
-		"
-	>
-		<!-- Loading -->
-		<div v-if="isLoading" class="flex w-full flex-col items-center justify-center">
-			<div class="text-ink-gray-5 flex items-center space-x-2">
-				<LoaderCircle class="h-5 w-5 animate-spin" />
-				<span>{{ __('Loading...') }}</span>
-			</div>
-		</div>
+          <div v-if="isMobile" class="relative shrink-0">
+            <PhoneTitleHeader
+              v-if="mailbox !== 'search'"
+              :with-back="!!inboxTab && inboxTab !== 'primary'"
+              :menu-area="!inboxTab || inboxTab === 'primary' ? 'mail' : undefined"
+              :title="inboxTab && inboxTab !== 'primary' ? tabName(inboxTab) : mailboxName"
+              @back="router.push(routeForTab('primary'))"
+            >
+              <template v-if="clearScope || showDeleteBanner" #actions>
+                <div class="mr-2.5 flex items-center">
+                  <ClearListMenu
+                    :scope="clearScope"
+                    :empty-folder="showDeleteBanner ? __('Empty {0}', [mailboxName]) : undefined"
+                    :empty="listState === 'empty'"
+                    :target="{ account: accountId, mailbox }"
+                    :inbox="
+                      mailbox === store.mailboxIds.inbox && (!inboxTab || inboxTab === 'primary')
+                    "
+                    @empty-folder="showEmptyMailbox = true"
+                  />
+                </div>
+              </template>
+            </PhoneTitleHeader>
 
-		<template v-else-if="threadsResource?.data?.length || filter || mailbox === 'search'">
-			<ThreadPane
-				:thread-open="!!threadID"
-				@touch-start="onThreadTouchStart"
-				@touch-move="onThreadTouchMove"
-				@touch-end="onThreadTouchEnd"
-			>
-				<template #list>
-					<!-- The search view's own header: the query (click to edit) + removable filter pills, above
-					     the results toolbar. It owns the query surface; the results below just read the route. -->
-					<SearchResultsHeader v-if="mailbox === 'search'" />
+            <PhoneListHead :into="listTop">
+              <CategoryCards
+                v-if="inboxTab === 'primary'"
+                :cards="categoryCards"
+                :ready="categoryCardsReady"
+                :route-for="routeForTab"
+              />
 
-					<!-- Mobile header: title row (folders · mailbox + count · search) over
-					     a toolbar row (filter selector on the left, filter/refresh pills on the
-					     right). In selection mode the toolbar row swaps to ✕ / count / Select All.
-					     Search skips both rows (SearchResultsHeader is the header there; no tab
-					     in the bar reads as active), keeping only the selection
-					     toolbar and the loading bar — the border goes with the rows it underlines. -->
-					<div
-						v-if="isMobile"
-						class="relative shrink-0"
-						:class="{ 'border-b': mailbox !== 'search' || !!selections.length }"
-					>
-						<MobileTitleHeader
-							v-if="mailbox !== 'search'"
-							with-menu
-							with-search
-							:title="mailboxName"
-							:count="threadCount ? __('{0} threads', [threadCount]) : undefined"
-						/>
+              <p
+                v-if="showDeleteBanner && mailbox !== 'search'"
+                class="text-p-sm text-ink-gray-5 px-4 pb-3"
+              >
+                {{ __('Deleted forever after 30 days') }}
+              </p>
 
-						<!-- Trash/Junk auto-delete banner — below the title (its desktop slot above
-						     the whole header read as chrome on top of the page). Borderless: it
-						     reads as part of the header block, not a boxed-off strip. -->
-						<div v-if="showDeleteBanner && mailbox !== 'search'" class="space-x-1 px-4">
-							<span class="text-ink-gray-5">
-								{{ __('Items in this mailbox will be automatically deleted after 30 days.') }}
-							</span>
-							<Button
-								:label="__('Delete Now')"
-								variant="ghost"
-								@click="showEmptyMailbox = true"
-							/>
-						</div>
+              <MailListToolbar
+                v-if="mailbox !== 'search'"
+                :title="title"
+                :filter-options="FILTER_OPTIONS"
+              >
+                <template #filter>
+                  <ListFilterChips
+                    :filter-options="FILTER_OPTIONS"
+                    :filter="filter"
+                    :clear="clearFilter"
+                    :outline="inboxTab === 'primary' && !categoryCardsReady"
+                  />
+                </template>
+              </MailListToolbar>
+            </PhoneListHead>
+          </div>
 
-						<!-- Both toolbar variants share h-12 so toggling selection mode doesn't shift the list. -->
-						<!-- px-1/gap-1 match the title row above, so the ✕ shares the hamburger's
-						     axis and the count text starts where the title does. -->
-						<div v-if="selections.length" class="flex h-12 items-center gap-1 px-1">
-							<Button variant="ghost" class="!h-10 !w-10 !rounded-full" @click="toggleSelectAll(false)">
-								<template #icon><X class="icon !h-5 !w-5" /></template>
-							</Button>
-							<span class="flex-1 truncate text-base !font-medium">
-								{{ __('{0} selected', [String(selections.length)]) }}
-							</span>
-							<button
-								class="text-ink-gray-8 text-md shrink-0 px-2 !font-medium"
-								@click="toggleSelectAll(!isAllSelected)"
-							>
-								{{ isAllSelected ? __('Unselect All') : __('Select All') }}
-							</button>
-						</div>
-						<!-- No `loading`: the bar below spans this whole header block, so it
-						     also covers selection mode and search, where this row is absent. -->
-						<MailListToolbar
-							v-else-if="mailbox !== 'search'"
-							:title="title"
-							:filter-options="FILTER_OPTIONS"
-						/>
+          <MailListToolbar
+            v-if="!isMobile"
+            :title="title"
+            :filter-options="FILTER_OPTIONS"
+            :show-filter="!selections.length && mailbox !== 'search'"
+            :show-actions="!selections.length"
+            :fetching="isFetching"
+            @refresh="refreshThreads()"
+          >
+            <template #lead>
+              <div v-if="!isAllAccountsSearch" class="mr-5">
+                <SelectAllCheckbox
+                  :selected="isAllSelected"
+                  :some="selections.length > 0"
+                  @toggle="toggleSelectAll"
+                />
+              </div>
+            </template>
 
-						<!-- Loading bar -->
-						<LoadingBar v-if="threadsResource?.loading" />
-					</div>
+            <template v-if="!selections.length && mailbox !== 'search'" #filter>
+              <ListFilterChips
+                :filter-options="FILTER_OPTIONS"
+                :filter="filter"
+                :clear="clearFilter"
+              />
+            </template>
 
-					<!-- Toolbar/Actions -->
-					<MailListToolbar
-						v-else
-						:title="title"
-						:filter-options="FILTER_OPTIONS"
-						:show-filter="!selections.length && mailbox !== 'search'"
-						:show-actions="!selections.length"
-						:fetching="isFetching"
-						:loading="threadsResource?.loading"
-						@refresh="refreshThreads()"
-					>
-						<template #lead>
-							<div v-if="!isAllAccountsSearch" class="mr-5">
-								<Tooltip
-									:text="
-										isAllSelected
-											? __('Clear All (Esc)')
-											: __('Select All ({0}+A)', [modifier])
-									"
-								>
-									<div
-										class="checkbox-hitbox -m-3 cursor-pointer p-3"
-										@click.stop.prevent="toggleSelectAll(!isAllSelected)"
-									>
-										<Checkbox
-											:model-value="isAllSelected"
-											size="md"
-											class="pointer-events-none"
-										/>
-									</div>
-								</Tooltip>
-							</div>
-						</template>
+            <template #actions>
+              <ClearListMenu
+                v-if="clearScope && !selections.length && listState !== 'empty'"
+                :scope="clearScope"
+                :target="{ account: accountId, mailbox }"
+              />
+              <SelectActionButtons
+                v-if="selections.length"
+                :actions="selectActions"
+                :filing="folderSelectionOptions"
+                :collapsed="showReadingPane"
+              />
+            </template>
+          </MailListToolbar>
 
-						<template #actions>
-							<template v-if="selections.length">
-								<Dropdown v-if="showReadingPane" :options="selectActions">
-									<Button variant="ghost" :tooltip="__('Actions')">
-										<template #icon>
-											<Ellipsis class="icon" />
-										</template>
-									</Button>
-								</Dropdown>
-								<template v-else>
-									<Button
-										v-for="action in selectActions.filter((a) => a.condition())"
-										:key="action.label"
-										:tooltip="action.label"
-										variant="ghost"
-										@click="action.onClick"
-									>
-										<template #icon>
-											<component :is="action.icon" class="icon" />
-										</template>
-									</Button>
-								</template>
-							</template>
+          <PullToRefreshIndicator
+            v-if="isMobile"
+            :offset="pull.offset"
+            :progress="pull.progress"
+            :pulling="pull.pulling"
+            :refreshing="pull.refreshing"
+          />
+          <div v-if="listState === 'loading'" class="min-h-0 flex-1 overflow-hidden">
+            <div ref="listTop" />
+            <MailListSkeleton :selectable="!isAllAccountsSearch" :date-headers="headersVisible" />
+          </div>
 
-							<Dropdown v-if="showMoveTo" :options="moveToOptions">
-								<Button variant="ghost" :tooltip="__('Move To')">
-									<template #icon>
-										<component :is="FolderInput" class="icon" />
-									</template>
-								</Button>
-							</Dropdown>
-							<Dropdown v-if="showAddTo" :options="addToOptions">
-								<Button variant="ghost" :tooltip="__('Add To')">
-									<template #icon>
-										<component :is="FolderPlus" class="icon" />
-									</template>
-								</Button>
-							</Dropdown>
-							<Dropdown v-if="showRemoveFrom" :options="removeFromOptions">
-								<Button variant="ghost" :tooltip="__('Remove From')">
-									<template #icon>
-										<component :is="FolderMinus" class="icon" />
-									</template>
-								</Button>
-							</Dropdown>
-						</template>
-					</MailListToolbar>
+          <div
+            v-else-if="threadRows.length"
+            ref="mailList"
+            class="h-full overflow-y-auto overscroll-contain max-sm:pb-[calc(9rem+env(safe-area-inset-bottom))]"
+            :style="pull.listStyle"
+            @focusin="onListFocusIn"
+          >
+            <div ref="listTop" />
+            <div v-for="(group, key) in groupedThreads" :key="key">
+              <MailGroupHeader
+                v-if="headersVisible"
+                :date-key="key"
+                :collapsed="collapsedGroups.includes(key)"
+                :collapsible="!isLastGroup(key)"
+                :focused="cursorRowKey === `group:${key}`"
+                :selected="isGroupSelected(key)"
+                @toggle="toggleGroupCollapse(key)"
+                @clear="clearAllReturned"
+              >
+                <template #lead="{ label }">
+                  <div
+                    v-if="!isAllAccountsSearch && (!isMobile || mobileSelectionMode)"
+                    class="checkbox-hitbox -mx-3 -my-2.5 flex cursor-pointer items-center py-2.5 pl-3 pr-8"
+                    @click.stop.prevent="toggleSelect(getGroupThreads(key), !isGroupSelected(key))"
+                  >
+                    <Checkbox
+                      :model-value="isGroupSelected(key)"
+                      size="md"
+                      class="pointer-events-none [&_input]:mt-0"
+                      :aria-label="__('Select all of {0}', [label])"
+                    />
+                  </div>
+                </template>
+              </MailGroupHeader>
+              <template v-if="isMobile || !collapsedGroups.includes(key)">
+                <template v-for="row in groupedRows[key]" :key="row.key">
+                  <StackListItem
+                    v-if="row.type === 'stack'"
+                    :drafts="mailbox === store.mailboxIds.drafts"
+                    :unarchive="true"
+                    :threads="row.threads"
+                    :expanded="row.expanded"
+                    :selection-mode="mobileSelectionMode"
+                    :is-selected="isStackSelected(row.threads.map((t) => t.thread_id))"
+                    :class="rowClasses(row)"
+                    :data-row-key="row.key"
+                    @toggle="toggleStack(row)"
+                    @set-seen="(seen: boolean) => stackSetSeen(row.threads, seen)"
+                    @archive-threads="stackArchive(row.threads)"
+                    @unarchive-threads="handleUnarchiveThreads(stackIDs(row.threads))"
+                    @trash-threads="stackTrash(row.threads)"
+                    @delete-threads="stackDelete(row.threads)"
+                    @set-selected="
+                      (selected: boolean) =>
+                        toggleSelect(
+                          row.threads.map((t) => t.thread_id),
+                          selected,
+                        )
+                    "
+                  />
+                  <MailListItem
+                    v-else
+                    :mailbox
+                    :drafts="mailbox === store.mailboxIds.drafts"
+                    :unarchive="!isAllAccountsSearch"
+                    :mail="row.thread"
+                    :account-id="isAllAccountsSearch ? row.thread.account : undefined"
+                    :account-label="
+                      isAllAccountsSearch ? shortAccountLabel(row.thread.account_name) : undefined
+                    "
+                    :selectable="!isAllAccountsSearch"
+                    :selection-mode="mobileSelectionMode"
+                    :is-selected="selections.includes(row.thread.thread_id)"
+                    :hide-sender="row.inStack"
+                    :draggable="
+                      !isMobile && !isAllAccountsSearch && mailbox !== store.mailboxIds.drafts
+                    "
+                    :screened="screener.active.value && screener.isScreened(row.thread)"
+                    :pinnable="pinnable"
+                    :class="rowClasses(row)"
+                    :data-row-key="row.key"
+                    @set-pinned="(pinned: boolean) => pinThreads([row.thread], pinned, mailbox)"
+                    @drag-start="(e: DragEvent) => startThreadDrag(row.thread, e)"
+                    @drag-end="threadDrag.end()"
+                    @set-seen="(seen: boolean) => rowSetSeen(row.thread, seen)"
+                    @archive-thread="rowArchive(row.thread)"
+                    @unarchive-thread="handleUnarchiveThreads([row.thread.thread_id])"
+                    @trash-thread="rowTrash(row.thread)"
+                    @delete-thread="junkOrDeleteThreads([row.thread.thread_id], false)"
+                    @set-flagged="(flagged: boolean) => rowSetFlagged(row.thread, flagged)"
+                    @set-selected="
+                      (selected: boolean) =>
+                        !isAllAccountsSearch && toggleSelect([row.thread.thread_id], selected)
+                    "
+                  />
+                </template>
+              </template>
+            </div>
+            <div ref="loadMoreSentinel" class="h-px" />
+            <div v-if="loadingMore" class="flex justify-center py-4 sm:py-3">
+              <span
+                class="lucide-loader-circle text-ink-gray-5 size-5 animate-spin sm:size-4"
+                aria-hidden="true"
+              />
+            </div>
+            <JunkAndTrashRow
+              v-else-if="
+                mailbox === 'search' && junkAndTrash.leftOut.value?.count && !searchResults.hasNext
+              "
+              :label="junkAndTrash.label.value"
+              @toggle="junkAndTrash.show(!junkAndTrash.shown.value)"
+            />
+          </div>
+          <div v-else class="flex h-full flex-col">
+            <div ref="listTop" />
+            <PhoneSearchRecents
+              v-if="isMobile && mailbox === 'search' && !hasSearchQuery && listState !== 'error'"
+              class="min-h-0 flex-1 overflow-y-auto"
+            />
+            <div v-else class="flex min-h-0 flex-1 items-center justify-center">
+              <SearchResultsState
+                v-if="mailbox === 'search' && hasSearchQuery"
+                v-bind="searchEmptyState"
+                :failed="listState === 'error'"
+                :retry="refetchThreads"
+              />
+              <LoadError
+                v-else-if="listState === 'error'"
+                :title="__('Could not load the list.')"
+                :error="activeThreads.error"
+                @retry="retryList"
+              />
+              <div v-else class="text-ink-gray-5 flex flex-col items-center">
+                <NoMails
+                  v-if="mailbox !== 'search' && (isMobile || !showReadingPane)"
+                  class="text-ink-gray-2 mb-2 size-16"
+                />
+                <p>
+                  {{
+                    mailbox !== 'search'
+                      ? filter
+                        ? __('No mail matches the selected filter.')
+                        : __('No mail in {0}.', [
+                            inboxCategory ? tabName(inboxCategory) : mailboxName,
+                          ])
+                      : __('Search your mail')
+                  }}
+                </p>
+              </div>
+            </div>
+          </div>
+        </template>
 
-					<!-- Mail list -->
-					<div
-						v-if="threadsResource?.data?.length"
-						ref="mailList"
-						class="h-full overflow-y-auto overscroll-contain max-sm:pb-20"
-					>
-						<div v-for="(group, key) in groupedThreads" :key="key">
-							<MailGroupHeader
-								v-if="groupMessagesBy !== 'None' && !isMobile"
-								:date-key="key"
-								:monthly="groupMessagesBy === 'Month'"
-								:collapsed="collapsedGroups.includes(key)"
-								:collapsible="!isLastGroup(key)"
-								:focused="focusedRowKey === `group:${key}`"
-								:selected="isGroupSelected(key)"
-								@toggle="toggleGroupCollapse(key)"
-							>
-								<!-- Mobile: group select ("all of Today") appears only in selection mode. -->
-								<template #lead>
-									<div
-										v-if="!isAllAccountsSearch && (!isMobile || mobileSelectionMode)"
-										class="pr-7.5 checkbox-hitbox -m-3 cursor-pointer py-3 pl-3"
-										@click.stop.prevent="
-											toggleSelect(getGroupThreads(key), !isGroupSelected(key))
-										"
-									>
-										<Checkbox
-											:model-value="isGroupSelected(key)"
-											size="md"
-											class="pointer-events-none"
-										/>
-									</div>
-								</template>
-							</MailGroupHeader>
-							<template v-if="isMobile || !collapsedGroups.includes(key)">
-								<!-- A stack row stands in for a run of look-alike threads; when expanded, its
-								     members follow it as ordinary (indented) rows. -->
-								<template v-for="row in groupedRows[key]" :key="row.key">
-									<!-- Stacks are disabled in search (see stackingEnabled), so unlike the thread
-									     rows below they never need the all-accounts cross-account handling. -->
-									<StackListItem
-										v-if="row.type === 'stack'"
-										:threads="row.threads"
-										:expanded="row.expanded"
-										:is-selected="isStackSelected(row.threads)"
-										:class="rowClasses(row)"
-										:data-row-key="row.key"
-										@toggle="toggleStack(row)"
-										@set-seen="(seen: boolean) => stackSetSeen(row.threads, seen)"
-										@archive-threads="stackArchive(row.threads)"
-										@trash-threads="stackTrash(row.threads)"
-										@delete-threads="stackDelete(row.threads)"
-										@set-selected="
-											(selected: boolean) =>
-												toggleSelect(
-													row.threads.map((t) => t.thread_id),
-													selected,
-												)
-										"
-									/>
-									<MailListItem
-										v-else
-										:mailbox
-										:mail="row.thread"
-										:account-id="isAllAccountsSearch ? row.thread.account : undefined"
-										:account-label="
-											isAllAccountsSearch ? shortAccountLabel(row.thread.account_name) : undefined
-										"
-										:selectable="!isAllAccountsSearch"
-										:selection-mode="mobileSelectionMode"
-										:is-selected="selections.includes(row.thread.thread_id)"
-										:hide-sender="row.inStack"
-										:draggable="!isMobile && !isAllAccountsSearch"
-										:class="rowClasses(row)"
-										:data-row-key="row.key"
-										@drag-start="(e: DragEvent) => startThreadDrag(row.thread, e)"
-										@drag-end="threadDrag.end()"
-										@set-seen="(seen: boolean) => rowSetSeen(row.thread, seen)"
-										@archive-thread="rowArchive(row.thread)"
-										@trash-thread="rowTrash(row.thread)"
-										@delete-thread="junkOrDeleteThreads([row.thread.thread_id], false)"
-										@set-flagged="(flagged: boolean) => rowSetFlagged(row.thread, flagged)"
-										@set-selected="
-											(selected: boolean) =>
-												!isAllAccountsSearch &&
-												toggleSelect([row.thread.thread_id], selected)
-										"
-									/>
-								</template>
-							</template>
-						</div>
-						<!-- Infinite-scroll sentinel: entering the viewport near the list bottom loads the next
-						     batch (appended, never refetching loaded rows). Sits after all groups so collapsing
-						     a group can't disable it. -->
-						<div ref="loadMoreSentinel" class="h-px" />
-						<div v-if="loadingMore" class="flex justify-center py-3">
-							<LoaderCircle class="text-ink-gray-5 h-4 w-4 animate-spin" />
-						</div>
-					</div>
-					<div v-else class="flex h-full items-center justify-center">
-						<!-- While the (still-mounted) search header's new query loads, this area is the
-						     loading surface — the empty message must not flash first. -->
-						<LoaderCircle
-							v-if="threadsResource?.loading"
-							class="text-ink-gray-5 h-5 w-5 animate-spin"
-						/>
-						<p v-else class="text-ink-gray-5">
-							{{
-								mailbox !== 'search'
-									? __('No mails found for the selected filter.')
-									: hasSearchQuery
-										? __('No results found for the given query.')
-										: __('Search your mail')
-							}}
-						</p>
-					</div>
-				</template>
+        <MailThread
+          v-for="pane in threadPanes"
+          :key="pane.key"
+          :ref="holdThreadPane(pane)"
+          :swipe="threadSwipe"
+          :beside="pane.beside"
+          :mailbox
+          :thread-i-d="pane.id"
+          :threads="threadIDs"
+          :threads-loading="listState === 'loading'"
+          :listed="pane.row"
+          :land-on="mailbox === 'search' ? pane.row?.match_id : undefined"
+          :can-go-next="canGoNext"
+          :returned="!!pane.row?.returned"
+          :no-reply="!!pane.row?.no_reply"
+          :snoozed-at="pane.row?.snoozed_at"
+          :returned-at="pane.row?.returned_at"
+          @reload-mails="resetThreads"
+          @set-seen="
+            (seen: boolean, ids: string[]) =>
+              handleSetSeen({ [Number(seen)]: [threadID!] }, seen, ids)
+          "
+          @sync-unseen="handleSyncUnseen"
+          @set-flagged="(ids: string[], flagged: boolean) => setFlaggedSubmit({ ids, flagged })"
+          @set-pinned="
+            (ids: string[], pinned: boolean, folder: string) =>
+              pinMails(store.accountId, ids, pinned, folder)
+          "
+          @snooze-thread="(until: string) => snoozeTo([threadID!], until)"
+          @unsnooze-thread="unsnoozeThreads([threadID!])"
+          @clear-returned="currentThread && clearReturned([currentThread], accountId)"
+          @archive-thread="handleArchiveThreads([threadID!])"
+          @unarchive-thread="handleUnarchiveThreads([threadID!])"
+          @move-thread="
+            (moveToMailbox: string) => handleMoveThreads({ [moveToMailbox]: [threadID!] })
+          "
+          @add-thread-to-mailbox="
+            (mailboxId: string) => handleAddThreadsToMailbox(mailboxId, [threadID!])
+          "
+          @remove-thread-from-mailbox="
+            (mailboxId: string) => handleRemoveThreadsFromMailbox(mailboxId, [threadID!])
+          "
+          @set-spam-status="
+            (spam: boolean) =>
+              spam
+                ? junkOrDeleteThreads([threadID!], true)
+                : handleSetSpamStatus({ 0: [threadID!] })
+          "
+          @delete-thread="junkOrDeleteThreads([threadID!], false)"
+          @move-mail="handleMailMove"
+          @mark-mail-spam="handleMailSpam"
+          @delete-mail="handleMailDelete"
+          @prev-thread="goToThreadByOffset(-1)"
+          @next-thread="goToThreadByOffset(1)"
+        />
+      </ThreadPane>
+    </template>
 
-				<MailThread
-					ref="mailThread"
-					:slide="threadSlide"
-					@slide-done="threadSlide = ''"
-					:mailbox
-					:thread-i-d
-					:threads="threadIDs"
-					:messages="currentThread?.messages"
-					:can-go-next="canGoNext"
-					@reload-mails="resetThreads"
-					@set-seen="
-						(seen: boolean, ids: string[]) =>
-							handleSetSeen({ [Number(seen)]: [threadID!] }, seen, ids)
-					"
-					@sync-unseen="handleSyncUnseen"
-					@set-flagged="
-						(ids: string[], flagged: boolean) => setFlagged.submit({ ids, flagged })
-					"
-					@move-thread="
-						(moveToMailbox: string) =>
-							handleMoveThreads({ [moveToMailbox]: [threadID!] })
-					"
-					@add-thread-to-mailbox="
-						(mailboxId: string) => handleAddThreadsToMailbox(mailboxId, [threadID!])
-					"
-					@remove-thread-from-mailbox="
-						(mailboxId: string) =>
-							handleRemoveThreadsFromMailbox(mailboxId, [threadID!])
-					"
-					@set-spam-status="
-						(spam: boolean) =>
-							spam
-								? junkOrDeleteThreads([threadID!], true)
-								: handleSetSpamStatus({ 0: [threadID!] })
-					"
-					@delete-thread="junkOrDeleteThreads([threadID!], false)"
-					@move-mail="handleMailMove"
-					@mark-mail-spam="handleMailSpam"
-					@delete-mail="handleMailDelete"
-					@prev-thread="goToThreadByOffset(-1)"
-					@next-thread="goToThreadByOffset(1)"
-				/>
-			</ThreadPane>
-		</template>
+    <div v-else class="flex w-full flex-col">
+      <PhoneTitleHeader v-if="isMobile" menu-area="mail" :title="mailboxName" />
+      <LoadError
+        v-if="listState === 'error'"
+        class="flex-1"
+        :title="__('Could not load the list.')"
+        :error="activeThreads.error"
+        @retry="retryList"
+      />
+      <div v-else class="text-ink-gray-5 flex flex-1 flex-col items-center justify-center">
+        <NoMails class="text-ink-gray-2 mb-2 h-16 w-16" />
+        <p>{{ __('No mail in {0}.', [mailboxName]) }}</p>
+      </div>
+    </div>
+  </div>
 
-		<!-- No mails (the search view keeps its header and shows an inline message instead) -->
-		<div v-else class="text-ink-gray-5 flex w-full flex-col items-center justify-center">
-			<NoMails class="text-ink-gray-2 mb-2 h-16 w-16" />
-			<p>{{ __('You have no mails in this folder.') }}</p>
-		</div>
-	</div>
-
-	<Dialog v-model:open="showEmptyMailbox" v-bind="emptyMailboxOptions" />
-	<Dialog v-model:open="showJunkOrDeleteThreads" v-bind="junkOrDeleteThreadsOptions" />
-	<ScreenedEmailAddressModal />
-	<!-- Selection action bar (design: 5·Selection) — replaces the tab bar while
-	     selecting: thumb reach, Delete last and red. -->
-	<!-- Same 52px row + safe-area padding as the tab bar it overlays, so entering/
-	     leaving selection mode never shifts the layout. Teleported to body: inside
-	     the layout's `isolate` stacking context, no z-index could beat the nav. -->
-	<Teleport to="body">
-	<div
-		v-if="mobileSelectionMode"
-		class="bg-surface-base fixed inset-x-0 bottom-0 z-20 border-t pb-[env(safe-area-inset-bottom)]"
-	>
-		<!-- Four labeled actions + More: seven unlabeled icons were the old screener
-		     trap (no labels, no tooltips on touch). Overflow actions and the folder
-		     menus live in the More sheet, which chains into the folder sheets. -->
-		<!-- flex-1 columns (like the tab bar underneath): equal widths keep the icon
-		     centers evenly spaced regardless of label length. -->
-		<div class="flex h-15 items-stretch">
-			<button
-				v-for="action in visibleSelectActions.slice(0, 4)"
-				:key="action.label"
-				class="text-ink-gray-7 flex flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] !font-semibold"
-				@click="action.onClick"
-			>
-				<component :is="action.icon" class="h-5 w-5" />
-				<span class="max-w-full truncate">{{ action.shortLabel ?? stripShortcutHint(action.label) }}</span>
-			</button>
-			<button
-				v-if="moreSelectionOptions.length"
-				class="text-ink-gray-7 flex flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] !font-semibold"
-				@click="showMoreActions = true"
-			>
-				<Ellipsis class="h-5 w-5" />
-				<span>{{ __('More') }}</span>
-			</button>
-		</div>
-
-		<AdaptiveDropdown
-			v-model:open="showMoreActions"
-			:options="moreSelectionOptions"
-		/>
-		<AdaptiveDropdown
-			v-model:open="showMoveToSheet"
-			:options="moveToOptions"
-			:title="__('Move To')"
-		/>
-		<AdaptiveDropdown
-			v-model:open="showAddToSheet"
-			:options="addToOptions"
-			:title="__('Add To')"
-		/>
-		<AdaptiveDropdown
-			v-model:open="showRemoveFromSheet"
-			:options="removeFromOptions"
-			:title="__('Remove From')"
-		/>
-	</div>
-	</Teleport>
-
+  <AdaptiveDialog v-model:open="showEmptyMailbox" v-bind="emptyMailboxOptions" />
+  <AdaptiveDialog v-model:open="showJunkOrDeleteThreads" v-bind="junkOrDeleteThreadsOptions" />
+  <SnoozeMenu
+    v-model:open="showSnooze"
+    v-model:picking="pickingSnooze"
+    :current="snoozedUntilOf(snoozing)"
+    @pick="(until: string) => snoozeTo(snoozing, until)"
+  />
+  <MobileSelectionBar
+    :open="mobileSelectionMode"
+    :actions="selectActions"
+    :extra-options="folderSelectionOptions"
+    :count="selections.length"
+    :all-selected="isAllSelected"
+    @toggle-all="toggleSelectAll"
+  />
 </template>
 <script setup lang="ts">
-import { computed, inject, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue'
-import { appPageMeta } from '@/utils/documentTitle'
+import { Breadcrumbs, Button, Checkbox, PageHeader } from 'frappe-ui'
+import {
+  computed,
+  h,
+  onMounted,
+  onScopeDispose,
+  onUnmounted,
+  reactive,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import {
-	Archive,
-	CircleAlert,
-	CircleCheck,
-	Ellipsis,
-	FolderInput,
-	FolderMinus,
-	FolderPlus,
-	LoaderCircle,
-	Mail as MailIcon,
-	MailOpen,
-	RefreshCw,
-	Star,
-	StarOff,
-	Trash2,
-	X,
-} from 'lucide-vue-next'
-import {
-	Breadcrumbs,
-	Button,
-	Checkbox,
-	Dialog,
-	Dropdown,
-	Tooltip,
-	call,
-	createResource,
-	usePageMeta,
-} from 'frappe-ui'
 
-import {
-	isMac,
-	raisePromiseToast,
-	raiseToast,
-	shouldIgnoreKeypress,
-} from '@/apps/mail/utils'
-import { stripShortcutHint } from '@/utils/actionLabel'
-import { commonMailboxIds } from '@/apps/mail/utils/mailboxTargets'
-import { utcDayEnd, utcDayStart } from '@/apps/mail/utils/datetime'
-import {
-	hasCursor,
-	isNavigationKey,
-	navigationOffset,
-	neighbourAfterRemoval,
-	stepFromKey,
-	useGPrefix,
-} from '@/apps/mail/utils/listNavigation'
-import {
-	useListReload,
-	useMobileSelection,
-	useReadingPane,
-	useScreenSize,
-	useSwipeNav,
-	useUndo,
-	useMobileSearch,
-} from '@/apps/mail/utils/composables'
-import { useThreadDrag } from '@/apps/mail/composables/useThreadDrag'
-import { useStoredFilter } from '@/apps/mail/utils/listFilter'
-import { useListRows } from '@/apps/mail/composables/useListRows'
-import {
-	PAGE_LENGTH,
-	usePaginatedThreads,
-} from '@/apps/mail/composables/usePaginatedThreads'
-import { useThreadActions } from '@/apps/mail/utils/useThreadActions'
-import { type MailboxRole, userStore } from '@/apps/mail/stores/user'
-import AdaptiveDropdown from '@/components/AdaptiveDropdown.vue'
+import { api, client, useInfiniteQuery, useMutation, type InputOf } from '@/api'
+import ClearListMenu from '@/apps/mail/components/ClearListMenu.vue'
 import HeaderActions from '@/apps/mail/components/HeaderActions.vue'
-import LoadingBar from '@/apps/mail/components/LoadingBar.vue'
 import NoMails from '@/apps/mail/components/Icons/NoMails.vue'
+import InboxHeaderTabs from '@/apps/mail/components/InboxHeaderTabs.vue'
+import JunkAndTrashRow from '@/apps/mail/components/JunkAndTrashRow.vue'
+import ListFilterChips from '@/apps/mail/components/ListFilterChips.vue'
+import MobileSelectionBar from '@/apps/mail/components/ListSelection/MobileSelectionBar.vue'
+import SelectActionButtons from '@/apps/mail/components/ListSelection/SelectActionButtons.vue'
+import SelectAllCheckbox from '@/apps/mail/components/ListSelection/SelectAllCheckbox.vue'
+import LoadError from '@/apps/mail/components/LoadError.vue'
 import MailGroupHeader from '@/apps/mail/components/MailGroupHeader.vue'
 import MailListItem from '@/apps/mail/components/MailListItem.vue'
-import MailThread from '@/apps/mail/components/MailThread.vue'
-import MobileTitleHeader from '@/apps/mail/components/mobile/MobileTitleHeader.vue'
-import ScreenedEmailAddressModal from '@/apps/mail/components/Modals/ScreenedEmailAddressModal.vue'
+import MailListSkeleton from '@/apps/mail/components/MailListSkeleton.vue'
 import MailListToolbar from '@/apps/mail/components/MailListToolbar.vue'
+import MailThread from '@/apps/mail/components/MailThread.vue'
+import CategoryCards from '@/apps/mail/components/mobile/CategoryCards.vue'
+import PhoneListHead from '@/apps/mail/components/mobile/PhoneListHead.vue'
+import PhoneSearchBar from '@/apps/mail/components/mobile/PhoneSearchBar.vue'
+import PhoneSearchRecents from '@/apps/mail/components/mobile/PhoneSearchRecents.vue'
+import PullToRefreshIndicator from '@/apps/mail/components/PullToRefreshIndicator.vue'
 import SearchResultsHeader from '@/apps/mail/components/SearchResultsHeader.vue'
+import SnoozeMenu from '@/apps/mail/components/SnoozeMenu.vue'
 import StackListItem from '@/apps/mail/components/StackListItem.vue'
 import ThreadPane from '@/apps/mail/components/ThreadPane.vue'
+import { byLatestMail, useCategoryCards } from '@/apps/mail/composables/useCategoryCards'
+import { listScope } from '@/apps/mail/composables/useClearList'
+import { useClearReturned } from '@/apps/mail/composables/useClearReturned'
+import { useConversationPrefetch } from '@/apps/mail/composables/useConversationPrefetch'
+import { tabName, useInboxTabs } from '@/apps/mail/composables/useInboxTabs'
+import { useJunkAndTrashMatches } from '@/apps/mail/composables/useJunkAndTrashMatches'
+import { useKeptRead } from '@/apps/mail/composables/useKeptRead'
+import { useListRows, type NavRow } from '@/apps/mail/composables/useListRows'
+import { useListSelection } from '@/apps/mail/composables/useListSelection'
+import { listPageLength, usePaginatedThreads } from '@/apps/mail/composables/usePaginatedThreads'
+import { usePullToRefresh } from '@/apps/mail/composables/usePullToRefresh'
+import { useRestoredRows } from '@/apps/mail/composables/useRestoredRows'
+import { useScreener } from '@/apps/mail/composables/useScreener'
+import { useThreadDrag } from '@/apps/mail/composables/useThreadDrag'
+import { useThreadPin } from '@/apps/mail/composables/useThreadPin'
+import { useThreadSwipe } from '@/apps/mail/composables/useThreadSwipe'
+import { useMailSocket } from '@/apps/mail/socket'
+import { takesPins, userStore, type MailboxRole } from '@/apps/mail/stores/user'
+import type { Thread } from '@/apps/mail/types'
+import {
+  isMac,
+  raiseError,
+  raisePromiseToast,
+  raiseToast,
+  shouldIgnoreKeypress,
+} from '@/apps/mail/utils'
+import {
+  isSearchFilterKey,
+  mailSearchEmptyState,
+  mailSearchRoute,
+  searchedOnlyAccount,
+  useDiscardingDrafts,
+  useListReload,
+  useMobileSearch,
+  useMobileSelection,
+  useReadingPane,
+  useScreenSize,
+  useUndo,
+} from '@/apps/mail/utils/composables'
+import { utcDayEnd, utcDayStart } from '@/apps/mail/utils/datetime'
+import { shownUnread } from '@/apps/mail/utils/folderUnread'
+import { useListFilter } from '@/apps/mail/utils/listFilter'
+import {
+  hasCursor,
+  isNavigationKey,
+  navigationOffset,
+  neighbourAfterRemoval,
+  stepFromKey,
+  useGPrefix,
+} from '@/apps/mail/utils/listNavigation'
+import { commonMailboxIds } from '@/apps/mail/utils/mailboxTargets'
+import { isLeavingList, isLocked, lockedHereFor, onRunSettled } from '@/apps/mail/utils/runningActs'
+import { selectActions as buildSelectActions } from '@/apps/mail/utils/selectActions'
+import { snoozeChoices } from '@/apps/mail/utils/snoozeTimes'
+import { threadRow } from '@/apps/mail/utils/threadRows'
+import { timeMenuOptions } from '@/apps/mail/utils/timeMenuOptions'
+import { mailboxParam, namesList } from '@/apps/mail/utils/unifiedFolders'
+import { useThreadActions } from '@/apps/mail/utils/useThreadActions'
+import AdaptiveDialog from '@/platform/feedback/AdaptiveDialog.vue'
+import { appDocumentTitle, usePageTitle } from '@/platform/page-meta'
+import { hidePhoneBarsOnScroll } from '@/platform/phone-chrome'
+import PhoneTitleHeader from '@/platform/phone-chrome/PhoneTitleHeader.vue'
+import { SearchResultsState } from '@/platform/search-results'
+import { translate as __ } from '@/platform/translation'
 
-import type { MailboxData, Thread, UserResource } from '@/apps/mail/types'
-import type { NavRow } from '@/apps/mail/composables/useListRows'
-
-const { accountId, mailbox, threadID } = defineProps<{
-	accountId: string
-	mailbox: string
-	threadID?: string
+const {
+  accountId,
+  mailbox,
+  threadID = '',
+} = defineProps<{
+  accountId: string
+  mailbox: string
+  threadID?: string
 }>()
-
 const route = useRoute()
 const router = useRouter()
 const { isMobile } = useScreenSize()
-const { listReloadRequest } = useListReload()
-const { setMobileSelectionActive } = useMobileSelection()
+const { listReloadRequest, rowReloadRequest } = useListReload()
 const { dropViewUndo } = useUndo()
-
-const socket = inject('$socket')
-const user = inject('$user') as UserResource
-
+const socket = useMailSocket()
 const store = userStore()
-const { mailboxes, mailboxIds } = store
+const { mailboxes } = store
 
-// Appearance
-
-// Split View. Shared with ThreadPane, which sizes both halves of the split from it — this view also
-// reads it to decide whether the info banners survive an open thread, and how the toolbar's bulk
-// actions collapse (into a menu with the pane taking two thirds of the row, spelled out without).
 const showReadingPane = useReadingPane()
 
-// Infinite scroll (shared by the threads and search resources — only one is active at a time).
-// usePaginatedThreads owns the state between the reset and append fetches: the epochs, the refresh
-// merge, the removal suppression, the sentinel, the edge crossing. See there.
 const {
-	container: mailListRef,
-	hasMore,
-	loadingMore,
-	isFetching,
-	canGoNext,
-	threadIDs,
-	threadByOffset,
-	takeResetWindow,
-	resetLimit,
-	beginReset,
-	beginRefresh,
-	onResetSuccess,
-	appendThreads,
-	loadMoreThenOpenEdge,
-	topUpIfShort,
-	suppressRemoved,
-	unsuppressRemoved,
+  listState,
+  listFramed,
+  container: mailListRef,
+  refetch: refetchThreads,
+  refresh: refreshList,
+  loadingMore,
+  isFetching,
+  canGoNext,
+  threadIDs,
+  threadByOffset,
+  loadMoreThenOpenEdge,
+  topUpIfShort,
 } = usePaginatedThreads({
-	resource: () => threadsResource.value,
-	fetchMore: () => (mailbox === 'search' ? loadMoreSearch : loadMoreThreads).reload(),
-	openThreadID: () => threadID,
-	onEdgeThread: (id, action) => (action === 'open' ? goToThread(id) : focusOnThread(id)),
-	// Deferred read — visibleThreadCount is declared below, with the rows it counts.
-	fillProgress: () => visibleThreadCount.value,
+  query: () => activeThreads.value,
+  rows: () => threadRows.value,
+  openThreadID: () => threadID,
+  onEdgeThread: (id, action) => (action === 'open' ? goToThread(id) : focusOnThread(id)),
+  fillProgress: () => visibleThreadCount.value,
+  framed: () => mailbox === 'search' || !!inboxTab.value || !!filter.value || filterChanged.value,
+  busy: () => emptyMailbox.isPending || refillPending.value,
+  asked: () => mailbox !== 'search' || hasSearchQuery.value,
+  refreshesFirst: () => mailbox !== 'search',
 })
+hidePhoneBarsOnScroll(mailListRef, { showOn: useMobileSelection().isMobileSelectionActive })
+const listTop = ref<HTMLElement | null>(null)
 
-// Rows and the cursor
-
-// Stacking earns its place only where mail arrives unasked-for and one sender can drown the rest. It is
-// off wherever the sender is not the signal, or where hiding rows would defeat the list itself:
-//   Sent, Drafts — every row is from me, so a pile headed by my own name says nothing (MailListItem
-//                  shows recipients rather than the sender here for exactly the same reason).
-//   Starred      — a list curated by hand: collapsing away rows I deliberately marked is backwards.
-//   Search       — results answer a question just asked, so every match should stay visible. This also
-//                  covers all-accounts search (a subset of 'search'), whose rows must be acted on
-//                  through per-row cross-account handlers a stack could not use.
 const stackingEnabled = computed(
-	() => !['search', 'starred', mailboxIds.sent, mailboxIds.drafts].includes(mailbox),
+  () => !['search', 'starred', store.mailboxIds.sent, store.mailboxIds.drafts].includes(mailbox),
 )
 
-// The date groups, the stacks and the keyboard cursor that walks them — all shared with the merged All
-// Inboxes list (see useListRows).
+const screener = useScreener()
+
+const pinnable = computed(() => takesPins(mailboxes.data?.find((m) => m.id === mailbox)))
+
 const {
-	groupMessagesBy,
-	groupedThreads,
-	getGroupThreads,
-	isLastGroup,
-	collapsedGroups,
-	expandedStacks,
-	groupedRows,
-	visibleThreadCount,
-	navigableRows,
-	focusedRowKey,
-	focusedRow,
-	focusRow,
-	focusOnThread,
-	rowClasses,
-	toggleStack,
-	toggleGroupCollapse,
-	revealThread,
+  headersVisible,
+  groupedThreads,
+  getGroupThreads,
+  isLastGroup,
+  collapsedGroups,
+  expandedStacks,
+  groupedRows,
+  visibleThreadCount,
+  navigableRows,
+  focusedRowKey,
+  cursorRowKey,
+  showCursor,
+  onListFocusIn,
+  focusedRow,
+  focusRow,
+  focusOnThread,
+  rowClasses,
+  toggleStack,
+  toggleGroupCollapse,
+  revealThread,
 } = useListRows({
-	threads: () => threadsResource.value?.data ?? [],
-	// Rows are keyed by mail name, prefixed with the account in an all-accounts search — where two
-	// accounts' rows sit in one list and a name alone need not be unique.
-	rowKey: (mail: Thread) =>
-		isAllAccountsSearch.value ? `${mail.account}:${mail.name}` : mail.name,
-	stackingEnabled: () => stackingEnabled.value,
-	openThreadID: () => threadID,
-	onOpenThreadHidden: () => goToMailbox(),
-	container: mailListRef,
+  threads: () => threadRows.value ?? [],
+  rowKey: (mail: Thread) =>
+    isAllAccountsSearch.value ? `${mail.account}:${mail.name}` : mail.name,
+  stackingEnabled: () => stackingEnabled.value,
+  pinsLead: () => pinnable.value,
+  hasMore: () => canGoNext.value,
+  openThreadID: () => threadID,
+  onOpenThreadHidden: () => goToMailbox(),
+  container: mailListRef,
 })
 
-// Every thread a row stands for: one for a thread row, the whole run for a stack, the whole day for a
-// header — mirroring exactly what each row's own checkbox selects.
 const rowThreadIDs = (row: NavRow): string[] =>
-	row.type === 'thread'
-		? [row.thread.thread_id]
-		: row.type === 'stack'
-			? row.threads.map((t) => t.thread_id)
-			: (getGroupThreads(row.dateKey) ?? [])
+  row.type === 'thread'
+    ? [row.thread.thread_id]
+    : row.type === 'stack'
+      ? row.threads.map((t) => t.thread_id)
+      : (getGroupThreads(row.dateKey) ?? [])
 
-// Derived rather than stored, mirroring isGroupSelected: it can never drift from `selections`, and
-// every existing path that mutates them (Cmd+A, Esc, resetSelections, shift+arrow, a member's own
-// checkbox) keeps the stack checkbox honest for free.
-const isStackSelected = (threads: Thread[]) =>
-	threads.every((t) => selections.value.includes(t.thread_id))
-
-// A deep link or a step to the next thread can land inside a collapsed stack or a folded day — surface
-// it either way, and leave the cursor on it (see revealThread).
 watch(
-	() => threadID,
-	(val) => val && revealThread(val),
-	{ immediate: true },
+  () => threadID,
+  (val) => val && revealThread(val),
+  {
+    immediate: true,
+  },
 )
 
-// Selection
+const {
+  selections,
+  isAllSelected,
+  mobileSelectionMode,
+  toggleSelect,
+  moveCursor,
+  toggleSelectAll,
+  resetSelections,
+  isGroupSelected,
+  isStackSelected,
+} = useListSelection({
+  keys: () => threadIDs.value,
+  groupKeys: (dateKey) => getGroupThreads(dateKey),
+  selectable: (key) => !lockedKeys.value.has(key),
+})
 
-const mailThreadRef = useTemplateRef('mailThread')
+const pull = reactive(
+  usePullToRefresh({
+    scroller: () => mailListRef.value,
+    enabled: () => isMobile.value && !mobileSelectionMode.value,
+    refresh: () => refreshThreads(),
+    screen: () => route.fullPath,
+  }),
+)
 
-const selections = ref<string[]>([])
-
-// Mobile selection mode (design: 5·Selection): rows show checkboxes, the toolbar
-// turns contextual, and the action bar replaces the tab bar (via the composable).
-const mobileSelectionMode = computed(() => isMobile.value && selections.value.length > 0)
-watch(mobileSelectionMode, (active) => setMobileSelectionActive(active))
-onUnmounted(() => setMobileSelectionActive(false))
-
-// Selection bar: first four condition-passing actions get labeled slots; the rest,
-// plus the folder menus, overflow into the More sheet (chained sheet opens).
-const showMoreActions = ref(false)
-const showMoveToSheet = ref(false)
-const showAddToSheet = ref(false)
-const showRemoveFromSheet = ref(false)
-
-const visibleSelectActions = computed(() => selectActions.value.filter((a) => a.condition()))
-
-const moreSelectionOptions = computed(() => [
-	...visibleSelectActions.value.slice(4).map((a) => ({
-		label: a.label,
-		icon: a.icon,
-		onClick: a.onClick,
-	})),
-	...(showMoveTo.value
-		? [{ label: __('Move To'), icon: FolderInput, onClick: () => (showMoveToSheet.value = true) }]
-		: []),
-	...(showAddTo.value
-		? [{ label: __('Add To'), icon: FolderPlus, onClick: () => (showAddToSheet.value = true) }]
-		: []),
-	...(showRemoveFrom.value
-		? [
-				{
-					label: __('Remove From'),
-					icon: FolderMinus,
-					onClick: () => (showRemoveFromSheet.value = true),
-				},
-			]
-		: []),
+const folderSelectionOptions = computed(() => [
+  ...(showMoveTo.value
+    ? [{ label: __('Move to'), icon: 'lucide-folder-input', options: moveToOptions.value ?? [] }]
+    : []),
+  ...(folderOptions.value.length
+    ? [{ label: __('Folders'), icon: 'lucide-folders', options: folderOptions.value }]
+    : []),
 ])
-const lastSelected = ref<string[]>()
 
-const isAllSelected = computed(
-	() => threadIDs.value.length && selections.value.length === threadIDs.value.length,
-)
-
-// Selecting no longer forces a collapsed date group or stack open. Ticking either one is how you act
-// on the whole set at once — collapse the pile, tick, archive — and expanding it on tick would undo
-// exactly the thing being asked for, at the worst moment. Nothing is concealed by staying collapsed:
-// the header or stack row shows its own checkbox ticked, and the toolbar counts individual threads.
-
-const toggleSelect = (
-	threadIDs: string[],
-	selected: boolean,
-	isKeyboardSelect: boolean = false,
-) => {
-	const allIDs = new Set([
-		...threadIDs,
-		...(isKeyboardSelect ? [] : getShiftSelectedIDs(threadIDs[0])),
-	])
-	if (selected) selections.value = [...new Set([...selections.value, ...allIDs])]
-	else selections.value = selections.value.filter((id) => !allIDs.has(id))
-	lastSelected.value = threadIDs
-}
-
-const getShiftSelectedIDs = (thread: string) => {
-	if (!(isShiftPressed.value && lastSelected.value?.length)) return []
-
-	const currentIndex = threadIDs.value.indexOf(thread)
-	const firstIndex = threadIDs.value.indexOf(lastSelected.value[0])
-	const lastIndex = threadIDs.value.indexOf(lastSelected.value.at(-1))
-
-	const farthestIndex =
-		Math.abs(currentIndex - firstIndex) > Math.abs(currentIndex - lastIndex)
-			? firstIndex
-			: lastIndex
-
-	const [lower, higher] = [farthestIndex, currentIndex].sort((a, b) => a - b)
-	return threadIDs.value.slice(lower, higher + 1)
-}
-
-const toggleSelectAll = (selected: boolean) => {
-	if (selected) selections.value = [...threadIDs.value]
-	else selections.value = []
-	lastSelected.value = undefined
-}
-
-const resetSelections = () => {
-	selections.value = []
-	lastSelected.value = undefined
-}
-
-const isGroupSelected = (key: string) =>
-	getGroupThreads(key).every((id) => selections.value.includes(id))
-
-// Shortcuts
-
-
-const modifier = computed(() => (isMac ? '⌘' : 'Ctrl'))
-
-const isShiftPressed = ref(false)
 const gPrefix = useGPrefix()
 const reloadInterval = ref<ReturnType<typeof setInterval>>()
-
 const handleKeyDown = (e: KeyboardEvent) => {
-	isShiftPressed.value = e.shiftKey
-	const key = e.key.toLowerCase()
+  if (!e.key) return
+  const key = e.key.toLowerCase()
 
-	// Handle Ctrl/Cmd+A (Select All)
-	if ((e.metaKey || e.ctrlKey) && key === 'a' && !shouldIgnoreKeypress(e, true)) {
-		e.preventDefault()
-		gPrefix.disarm()
-		return toggleSelectAll(true)
-	}
-
-	if (shouldIgnoreKeypress(e)) return
-
-	if (key === 'g') return handleGKeyPress(e)
-	// A letter after `g` is a mailbox jump, which MailLayout owns. Swallow it here so it can't
-	// also fire a thread-action shortcut sharing that letter.
-	if (gPrefix.armed.value) {
-		gPrefix.disarm()
-		return
-	}
-	if (key === 'enter') return handleEnter(e)
-	if (key === 'escape') return handleEscape(e)
-
-	const hasSelection = selections.value.length > 0 || threadID
-	if (hasSelection) handleThreadActions(e, key)
-	handleArrowNavigation(e, key)
+  if ((e.metaKey || e.ctrlKey) && key === 'a' && !shouldIgnoreKeypress(e, true)) {
+    e.preventDefault()
+    gPrefix.disarm()
+    return toggleSelectAll(true)
+  }
+  if (shouldIgnoreKeypress(e)) return
+  if (key === 'g') return handleGKeyPress(e)
+  if (gPrefix.armed.value) {
+    gPrefix.disarm()
+    return
+  }
+  if (key === 'enter') return handleEnter(e)
+  if (key === 'escape') return handleEscape(e)
+  const hasSelection = selections.value.length > 0 || threadID
+  if (hasSelection) handleThreadActions(e, key)
+  handleArrowNavigation(e, key)
 }
-
 const handleGKeyPress = (e: KeyboardEvent) => {
-	// The reading pane walks threads, so it names one; the list walks rows, so it takes the edge row —
-	// which is the day's header when one sits above the first mail.
-	const intent = gPrefix.press(e.shiftKey)
-
-	if (intent === 'last') {
-		if (threadID) return goToThread(threadIDs.value.at(-1))
-		return focusRow(navigableRows.value.at(-1))
-	}
-
-	if (intent === 'first') {
-		if (threadID) return goToThread(threadIDs.value[0])
-		return focusRow(navigableRows.value[0])
-	}
+  const intent = gPrefix.press(e.shiftKey)
+  if (intent === 'last') {
+    if (threadID) return goToThread(threadIDs.value.at(-1))
+    return focusRow(navigableRows.value.at(-1))
+  }
+  if (intent === 'first') {
+    if (threadID) return goToThread(threadIDs.value[0])
+    return focusRow(navigableRows.value[0])
+  }
 }
 
-// Enter means "act on the row I'm on": open a mail, or fold/unfold a stack or a day.
 const handleEnter = (e: KeyboardEvent) => {
-	e.preventDefault()
-
-	const row = focusedRow.value
-	if (!row) return focusRow(navigableRows.value[0])
-	if (row.type === 'thread') return goToThread(row.thread.thread_id)
-	if (row.type === 'stack') return toggleStack(row)
-	// Folds the day, or does nothing on the last group — exactly what clicking the header does.
-	toggleGroupCollapse(row.dateKey)
+  e.preventDefault()
+  const row = focusedRow.value
+  if (!row) return focusRow(navigableRows.value[0])
+  if (row.type === 'thread') return goToThread(row.thread.thread_id)
+  if (row.type === 'stack') return toggleStack(row)
+  toggleGroupCollapse(row.dateKey)
 }
-
 const handleEscape = (e: KeyboardEvent) => {
-	e.preventDefault()
-	if (threadID) goToMailbox()
-	else if (selections.value.length) resetSelections()
-	else focusedRowKey.value = undefined
+  e.preventDefault()
+  if (selections.value.length) resetSelections()
+  else if (threadID) {
+    showCursor()
+    goToMailbox()
+  } else focusedRowKey.value = undefined
 }
-
 const handleThreadActions = (e: KeyboardEvent, key: string) => {
-	const thread_ids = selections.value.length ? selections.value : [threadID!]
+  const thread_ids = (selections.value.length ? selections.value : [threadID!]).filter(
+    (id) => !lockedKeys.value.has(id) && !lockedHereFor(store.accountId, id),
+  )
+  if (!thread_ids.length) return
 
-	// Delete/Trash (Backspace on Mac, Delete on Windows)
-	if (key === (isMac ? 'backspace' : 'delete')) {
-		e.preventDefault()
-		if (e.shiftKey || mailbox === mailboxIds.trash)
-			return junkOrDeleteThreads(thread_ids, false)
-		return handleMoveThreads({ [mailboxIds.trash]: thread_ids })
-	}
+  if (key === (isMac ? 'backspace' : 'delete')) {
+    e.preventDefault()
+    if (e.shiftKey || mailbox === store.mailboxIds.trash || mailbox === store.mailboxIds.drafts)
+      return junkOrDeleteThreads(thread_ids, false)
+    return handleMoveThreads({
+      [store.mailboxIds.trash]: thread_ids,
+    })
+  }
 
-	// Mark as read/unread (u)
-	if (key === 'u') {
-		e.preventDefault()
-		return handleSetSeen({ [Number(e.shiftKey)]: thread_ids })
-	}
+  if (mailbox === store.mailboxIds.drafts) return
 
-	// Archive (e)
-	if (key === 'e') {
-		e.preventDefault()
-		return mailbox === mailboxIds.sent
-			? handleAddThreadsToMailbox(mailboxIds.archive, thread_ids)
-			: handleMoveThreads({ [mailboxIds.archive]: thread_ids })
-	}
+  if (key === 'u') {
+    e.preventDefault()
+    return handleSetSeen({
+      [Number(e.shiftKey)]: thread_ids,
+    })
+  }
 
-	// Mark as junk (!)
-	if (key === '!') {
-		e.preventDefault()
-		return junkOrDeleteThreads(thread_ids, true)
-	}
+  const acted = threadRows.value.filter((t) => thread_ids.includes(t.thread_id))
+  if (key === 'e') {
+    e.preventDefault()
+    if (acted.some((t) => t.can_archive)) return handleArchiveThreads(thread_ids)
+    if (acted.some((t) => t.can_unarchive)) return handleUnarchiveThreads(thread_ids)
+    return
+  }
+
+  if (key === '!') {
+    e.preventDefault()
+    if (!acted.some((t) => t.holds_received)) return
+    return junkOrDeleteThreads(thread_ids, true)
+  }
 }
-
 const handleArrowNavigation = (e: KeyboardEvent, key: string) => {
-	if (!isNavigationKey(key)) return
+  if (!isNavigationKey(key)) return
+  e.preventDefault()
+  const offset = navigationOffset(key)
+  const prevIDs = focusedRow.value ? rowThreadIDs(focusedRow.value) : []
+  let newIDs: string[] = []
 
-	e.preventDefault()
+  if (threadID) {
+    const next = threadByOffset(offset)
+    goToThreadByOffset(offset)
+    if (next) newIDs = [next]
+  } else {
+    const rows = navigableRows.value
+    const next = stepFromKey(rows, focusedRowKey.value, offset)
+    if (next) {
+      focusRow(next)
+      newIDs = rowThreadIDs(next)
+    } else if (hasCursor(rows, focusedRowKey.value)) loadMoreThenOpenEdge(offset, 'focus')
+  }
 
-	const offset = navigationOffset(key)
-	const prevIDs = focusedRow.value ? rowThreadIDs(focusedRow.value) : []
+  moveCursor(prevIDs, newIDs, e.shiftKey)
+}
+const selectActions = buildSelectActions(
+  () => selectedRows.value,
+  () => ({
+    archive: mailbox === store.mailboxIds.archive,
+    trash: mailbox === store.mailboxIds.trash,
+    drafts: mailbox === store.mailboxIds.drafts,
+    pinnable: pinnable.value,
+    snoozable: canSnooze.value && mailbox !== store.mailboxIds.snoozed,
+    snoozed: !!mailbox && mailbox === store.mailboxIds.snoozed,
+    sent: store.mailboxIds.sent,
+    archiveId: store.mailboxIds.archive,
+    inboxId: store.mailboxIds.inbox,
+  }),
+  {
+    star: () => setFlaggedByThreadIDs(selections.value, true),
+    unstar: () => setFlaggedByThreadIDs(selections.value, false),
+    archive: () => handleArchiveThreads(selections.value),
+    unarchive: () => handleUnarchiveThreads(selections.value),
+    junk: () => junkOrDeleteThreads(selections.value, true),
+    notJunk: () => handleSetSpamStatus({ 0: selections.value }),
+    trash: () => handleMoveThreads({ [store.mailboxIds.trash]: selections.value }),
+    delete: () => junkOrDeleteThreads(selections.value, false),
+    read: () => handleSetSeen({ 1: selections.value }),
+    unread: () => handleSetSeen({ 0: selections.value }),
+    pin: () => pinSelected(true),
+    unpin: () => pinSelected(false),
+    snooze: () => askSnooze([...selections.value]),
+    snoozeMenu: (_, { slots }) =>
+      h(
+        SnoozeMenu,
+        {
+          current: snoozedUntilOf(selections.value),
+          onPick: (until: string) => snoozeTo([...selections.value], until),
+        },
+        slots,
+      ),
+    snoozeOptions: () =>
+      timeMenuOptions(
+        snoozeChoices(),
+        (until) => snoozeTo([...selections.value], until),
+        () => askSnooze([...selections.value], true),
+      ),
+    unsnooze: () => {
+      unsnoozeThreads([...selections.value])
+      resetSelections()
+    },
+  },
+)
 
-	let newIDs: string[] = []
-
-	// At the last loaded thread, stepping further loads the next window (like the ThreadHeader arrows).
-	// newIDs stays the in-list target (empty at the edge), so shift-select skips the crossing — the
-	// appended thread resolves asynchronously and a reset would clear selections anyway.
-	if (threadID) {
-		// The reading pane walks threads rather than rows: opening one always reveals it, so it can
-		// never land on something hidden (see the threadID watcher).
-		const next = threadByOffset(offset)
-		goToThreadByOffset(offset)
-		if (next) newIDs = [next]
-	} else {
-		const rows = navigableRows.value
-		const next = stepFromKey(rows, focusedRowKey.value, offset)
-
-		if (next) {
-			focusRow(next)
-			newIDs = rowThreadIDs(next)
-		} else if (hasCursor(rows, focusedRowKey.value)) loadMoreThenOpenEdge(offset, 'focus')
-	}
-
-	// Handle shift+arrow selection. A row carries every thread it stands for, so shifting onto a stack
-	// takes its whole run and onto a header takes the day — the same sets their checkboxes select.
-	if (!(isShiftPressed.value && newIDs.length)) return
-
-	const shouldSelect = !newIDs.every((id) => selections.value.includes(id))
-	toggleSelect([...prevIDs, ...newIDs], shouldSelect, true)
+const canSnooze = computed(() =>
+  [store.mailboxIds.inbox, store.mailboxIds.archive, store.mailboxIds.snoozed].includes(mailbox),
+)
+const showSnooze = ref(false)
+const pickingSnooze = ref(false)
+const snoozing = ref<string[]>([])
+const snoozedUntilOf = (ids: string[]) =>
+  (ids.length === 1 && threadRows.value?.find((row) => row.thread_id === ids[0])?.snoozed_until) ||
+  undefined
+const askSnooze = (threadIds: string[], own = false) => {
+  snoozing.value = threadIds
+  if (own) pickingSnooze.value = true
+  else showSnooze.value = true
+}
+const snoozeTo = (ids: string[], until: string) => {
+  resetSelections()
+  void snoozeThreads(ids, until)
 }
 
-const handleKeyUp = (e: KeyboardEvent) => {
-	if (e.key === 'Shift') isShiftPressed.value = false
+const { pinThreads, pinMails } = useThreadPin()
+
+const { clearReturned } = useClearReturned()
+const clearAllReturned = () =>
+  clearReturned(
+    (threadRows.value ?? []).filter((row) => row.returned),
+    accountId,
+  )
+const pinSelected = (pinned: boolean) => {
+  pinThreads(selectedRows.value, pinned, mailbox)
+  resetSelections()
 }
 
-interface SelectAction {
-	label: string
-	// One-word label for the mobile selection bar; verb phrases stay in menus/tooltips.
-	shortLabel?: string
-	onClick: () => void
-	icon: typeof RefreshCw
-	condition: () => boolean
-}
-
-const selectActions = computed((): SelectAction[] => [
-	{
-		label: __('Star'),
-		onClick: () => setFlaggedByThreadIDs(selections.value, true),
-		icon: Star,
-		condition: () =>
-			selections.value.some(
-				(threadID) =>
-					threadsResource.value?.data?.find((t: Thread) => t.thread_id === threadID)
-						?.flagged === 0,
-			),
-	},
-	{
-		label: __('Unstar'),
-		onClick: () => setFlaggedByThreadIDs(selections.value, false),
-		icon: StarOff,
-		condition: () =>
-			selections.value.some(
-				(threadID) =>
-					threadsResource.value?.data?.find((t: Thread) => t.thread_id === threadID)
-						?.flagged === 1,
-			),
-	},
-	{
-		label: __('Archive (E)'),
-		onClick: () =>
-			mailbox === mailboxIds.sent
-				? handleAddThreadsToMailbox(mailboxIds.archive, selections.value)
-				: handleMoveThreads({ [mailboxIds.archive]: selections.value }),
-		icon: Archive,
-		condition: () => mailbox !== mailboxIds.archive,
-	},
-	{
-		label: __('Mark as Junk (!)'),
-		shortLabel: __('Junk'),
-		onClick: () => junkOrDeleteThreads(selections.value, true),
-		icon: CircleAlert,
-		condition: () =>
-			mailbox !== mailboxIds.drafts &&
-			selections.value.some(
-				(threadID) =>
-					threadsResource.value?.data?.find((t: Thread) => t.thread_id === threadID)
-						?.junk === 0,
-			),
-	},
-	{
-		label: __('Mark as Not Junk'),
-		shortLabel: __('Not Junk'),
-		onClick: () => handleSetSpamStatus({ 0: selections.value }),
-		icon: CircleCheck,
-		condition: () =>
-			selections.value.some(
-				(threadID) =>
-					threadsResource.value?.data?.find((t: Thread) => t.thread_id === threadID)
-						?.junk === 1,
-			),
-	},
-	{
-		label: __('Move to Trash (Delete)'),
-		shortLabel: __('Trash'),
-		onClick: () => handleMoveThreads({ [mailboxIds.trash]: selections.value }),
-		icon: Trash2,
-		condition: () => mailbox !== mailboxIds.trash,
-	},
-	{
-		label: __('Delete Threads (Shift+Delete)'),
-		shortLabel: __('Delete'),
-		onClick: () => junkOrDeleteThreads(selections.value, false),
-		icon: Trash2,
-		condition: () => mailbox === mailboxIds.trash,
-	},
-	{
-		label: __('Mark as Read (Shift+U)'),
-		shortLabel: __('Read'),
-		onClick: () => handleSetSeen({ 1: selections.value }),
-		icon: MailOpen,
-		condition: () =>
-			selections.value.some(
-				(threadID) =>
-					threadsResource.value?.data?.find((t: Thread) => t.thread_id === threadID)
-						?.seen === 0,
-			),
-	},
-	{
-		label: __('Mark as Unread (U)'),
-		shortLabel: __('Unread'),
-		onClick: () => handleSetSeen({ 0: selections.value }),
-		icon: MailIcon,
-		condition: () =>
-			selections.value.some(
-				(threadID) =>
-					threadsResource.value?.data?.find((t: Thread) => t.thread_id === threadID)
-						?.seen === 1,
-			),
-	},
-])
-
-// Search
-
-// An optimistic removal emptied the list but more threads exist, so a refill is coming once the server
-// mutation lands. Keeps the loading state (not the empty state) during the gap before the refill fetch.
 const refillPending = ref(false)
-// Current mailbox's record (carries total_emails/total_threads/unread_threads); used by the periodic
-// poll to detect count changes and by the tab title's unread badge.
 const mailboxObj = computed(() => mailboxes.data?.find((m) => m.id === mailbox))
 
-// ── Screener banner ─────────────────────────────────────────────────────────────────────────────
-// An info bar mirroring the trash/junk one, shown on the inbox while Hey-style screening is on and
-// unscreened threads are waiting. The count is the Screening folder's unread count, kept fresh by the
-// periodic mailbox poll below.
-const activeAccount = computed(() => user.data?.accounts?.find((a) => a.id === accountId))
-const screeningEnabled = computed(() => !!activeAccount.value?.enable_screening)
-const screenerCount = computed(
-	() =>
-		mailboxes.data?.find((m: MailboxData) => m.id === mailboxIds.screener)?.unread_threads ??
-		0,
-)
-const showScreenerBanner = computed(
-	() =>
-		// The mobile tab bar's Screener badge carries this nudge; the banner is desktop-only.
-		!isMobile.value &&
-		mailbox === mailboxIds.inbox &&
-		screeningEnabled.value &&
-		screenerCount.value > 0 &&
-		(showReadingPane.value || !threadID),
-)
-// Emphasise only the count phrase ("3 new threads") while keeping the sentence a single translatable
-// unit: the full string keeps a literal {0} placeholder (no args passed) so translators control word
-// order, then we split on {0} to slot the emphasised phrase back in.
-const screenerBanner = computed(() => {
-	const one = screenerCount.value === 1
-	const phrase = one ? __('1 new thread') : __('{0} new threads', [String(screenerCount.value)])
-	const sentence = one
-		? __('{0} is waiting to be screened.')
-		: __('{0} are waiting to be screened.')
-	const [before, after] = sentence.split('{0}')
-	return { phrase, before, after }
-})
-const goToScreener = () => router.push({ name: 'mail-screener', params: { accountId } })
-
-// Cross-account search: when the search dialog's "all accounts" toggle was on, the flag rides along in
-// the query (kept out of the filter conditions on the server). The merged results carry their owning
-// account, so each row opens in — and acts within — its own account (see the row-action wrappers).
 const isAllAccountsSearch = computed(() => mailbox === 'search' && route.query.all_accounts != null)
 
-// The row's account, by its short name: blank for the currently open account (only
-// the odd ones out get labelled), the local part otherwise, unless two accounts share one.
 const shortAccountLabel = (name?: string | null) =>
-	name ? (store.accountShortNames[name] ?? name) : undefined
+  name ? (store.accountShortNames[name] ?? name) : undefined
 
-// The mobile Search tab lands on this route with no query yet. There's nothing to fetch —
-// an empty filter would run an unbounded search — so the list area shows a hint instead
-// (all_accounts is scope, not a search condition, so it alone doesn't count as a query).
 const { hasSearchQuery } = useMobileSearch()
 
-// Null while a search is pending — the count is only known once the fetch resolves (set in the
-// searchResults transform below, reset in resetThreads). Guards the title against a stale or zero count.
+const searchResultsLabel = computed(() => {
+  if (listState.value === 'error') return ''
+  if (searchTotal.value === null) return __('Searching…')
+  return searchTotal.value === 1 ? __('1 result') : __('{0} results', [String(searchTotal.value)])
+})
+const searchCount = computed(() => {
+  if (!hasSearchQuery.value || listState.value === 'error') return undefined
+  if (searchTotal.value === null) return null
+  return searchTotal.value ? searchResultsLabel.value : undefined
+})
+const searchedText = computed(() =>
+  typeof route.query.text === 'string' ? route.query.text.trim() : '',
+)
+const searchFilterCount = computed(() => Object.keys(route.query).filter(isSearchFilterKey).length)
+const removeSearchFilters = () =>
+  router.replace(
+    mailSearchRoute(store.accountId, {
+      ...(searchedText.value && { text: searchedText.value }),
+      ...(isAllAccountsSearch.value && { all_accounts: '1' }),
+    }),
+  )
+const searchAllAccounts = () => {
+  const { inMailbox: _folder, ...query } = route.query
+  void router.replace({ query: { ...query, all_accounts: '1' } })
+}
+const searchEmptyState = computed(() =>
+  mailSearchEmptyState({
+    text: searchedText.value,
+    filtered: !!searchFilterCount.value,
+    account: searchedOnlyAccount(isAllAccountsSearch.value),
+    junkAndTrash: junkAndTrash.shown.value ? null : junkAndTrash.leftOut.value,
+    removeFilters: removeSearchFilters,
+    searchAllAccounts,
+    showJunkAndTrash: () => junkAndTrash.show(true),
+  }),
+)
+const phoneSearch = useTemplateRef<{ remember: () => void }>('phoneSearch')
+watch(
+  () => threadID,
+  (opened) => {
+    if (opened && mailbox === 'search') phoneSearch.value?.remember()
+  },
+)
+
 const searchTotal = ref<number | null>(null)
 
-// The search dialog stores bare `YYYY-MM-DD` days in the route; the API listens UTC, so the
-// day's bounds are resolved in the user's zone here at the request boundary (the URL stays clean).
 const searchFilter = () => {
-	const filter: Record<string, any> = { ...route.query }
-	if (typeof filter.after === 'string' && filter.after) filter.after = utcDayStart(filter.after)
-	if (typeof filter.before === 'string' && filter.before) filter.before = utcDayEnd(filter.before)
-	return filter
+  const filter: Record<string, unknown> = Object.fromEntries(
+    Object.entries(route.query).filter(([key]) => key === 'text' || isSearchFilterKey(key)),
+  )
+  if (typeof filter.after === 'string' && filter.after) filter.after = utcDayStart(filter.after)
+  if (typeof filter.before === 'string' && filter.before) filter.before = utcDayEnd(filter.before)
+  return filter
 }
-
-// Reset resource for search: the window starts at the top and runs as deep as the composable asks
-// (one page on a reset, the loaded list on a refresh), over-fetching one row to drive `hasMore`.
-const searchResults = createResource({
-	url: 'suite.mail.api.mail.search_mails',
-	makeParams: () => ({
-		account: store.accountId,
-		filter: searchFilter(),
-		limit: resetLimit(),
-		start: 0,
-		all_accounts: isAllAccountsSearch.value,
-	}),
-	transform: (data: [Thread[], number]) => {
-		searchTotal.value = data[1] ?? 0
-		return takeResetWindow(data[0])
-	},
-	onSuccess: () => {
-		onResetSuccess()
-		if (mailbox === 'search') isMailboxLoaded.value = true
-	},
-	// On failure the count never arrives, so clear the pending state instead of leaving the title stuck
-	// on "Searching…" — the empty result list then reads as "0 results".
-	onError: () => {
-		searchTotal.value = 0
-	},
+const junkAndTrash = useJunkAndTrashMatches({
+  asked: () => mailbox === 'search' && hasSearchQuery.value,
+  account: () => store.accountId,
+  filter: searchFilter,
+  allAccounts: () => isAllAccountsSearch.value,
 })
 
+const pageLength = listPageLength()
+const searchResults = useInfiniteQuery(api.mail.messages.search, () =>
+  mailbox === 'search' && hasSearchQuery.value
+    ? {
+        account: store.accountId,
+        filter: searchFilter(),
+        limit: pageLength,
+        start: 0,
+        all_accounts: isAllAccountsSearch.value,
+        junk_and_trash: junkAndTrash.shown.value,
+      }
+    : false,
+)
 watch(
-	() => JSON.stringify(route.query),
-	() => {
-		if (mailbox === 'search') resetThreads()
-	},
+  () => searchResults.total,
+  (total) => {
+    searchTotal.value = total ?? null
+  },
+)
+watch(
+  () => JSON.stringify(route.query),
+  () => {
+    if (mailbox === 'search') resetThreads()
+  },
 )
 
-// Main data
-
-// The remembered All/Unread/Starred/Has-attachments choice, its menu, and its own title (see
-// useStoredFilter) — all shared with the merged All Inboxes list. Starred is not offered inside
-// Trash, nor inside the Starred list itself, where it would filter a list to itself.
-const { filter, reloadFilter, FILTER_OPTIONS, filterTitle } = useStoredFilter({
-	scope: () => mailbox,
-	onChange: () => resetThreads(false),
-	starrable: () => ![mailboxIds.trash, 'starred'].includes(mailbox),
+const {
+  filter,
+  changed: filterChanged,
+  reloadFilter,
+  clear: clearFilter,
+  FILTER_OPTIONS,
+  filterTitle,
+} = useListFilter({
+  onChange: () => resetThreads(false),
+  starrable: () => ![store.mailboxIds.trash, 'starred'].includes(mailbox),
+  screenable: () => mailbox === store.mailboxIds.inbox && screener.active.value,
+  drafts: () => mailbox === store.mailboxIds.drafts,
 })
 
-const isMailboxLoaded = ref(false)
+const {
+  tabs: inboxTabs,
+  active: inboxTab,
+  category: inboxCategory,
+  known: inboxTabsKnown,
+  routeFor: routeForTab,
+} = useInboxTabs(
+  () => mailbox === store.mailboxIds.inbox && 'account',
+  () => ({ name: 'mail-mailbox', params: { accountId, mailbox: route.params.mailbox } }),
+  () => {
+    reloadFilter()
+    resetThreads(false)
+  },
+)
+const clearScope = computed(() =>
+  [
+    'search',
+    'starred',
+    store.mailboxIds.sent,
+    store.mailboxIds.drafts,
+    store.mailboxIds.trash,
+    store.mailboxIds.junk,
+  ].includes(mailbox)
+    ? undefined
+    : listScope(inboxCategory.value, mailboxName.value, filter.value),
+)
 
-// Reset resource for a mailbox: the window starts at the top and runs as deep as the composable asks
-// (see resetLimit) — one page on a reset, the loaded list on a refresh, so a refresh can tell which
-// loaded rows are gone. Over-fetches one row to detect whether more exist without relying on the
-// (flaky) stored count.
-const threads = createResource({
-	url: 'suite.mail.api.mail.get_threads',
-	makeParams: () => ({
-		account: store.accountId,
-		mailbox,
-		limit: resetLimit(),
-		start: 0,
-		filter_by: filter.value,
-	}),
-	transform: (data: [Thread[], string]) => takeResetWindow(data[0]),
-	onSuccess: (data: [Thread[], string]) => {
-		onResetSuccess()
-		if (mailbox === data[1]) isMailboxLoaded.value = true
-	},
+const threads = useInfiniteQuery(api.mail.threads.list, () =>
+  mailbox !== 'search' && inboxTabsKnown.value && namesList(mailbox, mailboxes.data)
+    ? {
+        account: store.accountId,
+        mailbox,
+        limit: pageLength,
+        filter_by: filter.value,
+        category: inboxCategory.value,
+      }
+    : false,
+)
+const activeThreads = computed(() => (mailbox === 'search' ? searchResults : threads))
+const { isDiscarding, withoutHeldDrafts } = useDiscardingDrafts()
+const keptRead = useKeptRead({
+  filtering: () => !!filter.value?.split(',').includes('unread'),
+  scope: () => [mailbox, accountId, filter.value, inboxTab.value],
+  key: (thread) => thread.thread_id,
 })
+const restoredRows = useRestoredRows({
+  key: (thread) => thread.thread_id,
+  scope: () => [mailbox, accountId, filter.value, inboxTab.value],
+  reread: () => refreshList(),
+})
+const builtRows = new WeakMap<object, Thread>()
+const builtRow = (row: Parameters<typeof threadRow>[0]): Thread => {
+  const built = builtRows.get(row) ?? threadRow(row, store.accountId)
+  builtRows.set(row, built)
+  return built
+}
+const threadRows = computed(() =>
+  restoredRows.withRestored(
+    keptRead.withKept(
+      activeThreads.value.rows
+        .filter((row) => !('reaction_only' in row && row.reaction_only))
+        .map(builtRow)
+        .filter((row) => !isLeavingList(store.accountId, mailbox, row.thread_id))
+        .filter((row) => !isDiscarding(row, { inDrafts: mailbox === store.mailboxIds.drafts }))
+        .map(withoutHeldDrafts),
+    ),
+  ),
+)
+const lockedKeys = computed(
+  () => new Set((threadRows.value ?? []).filter(isLocked).map((t: Thread) => t.thread_id)),
+)
+useConversationPrefetch({
+  rows: () => threadRows.value,
+  openThread: () => threadID || undefined,
+  focusedThreads: () => (focusedRow.value ? rowThreadIDs(focusedRow.value) : []),
+  inputFor: (row) => {
+    const input: InputOf<typeof api.mail.threads.open> = {
+      account: row.account || store.accountId,
+      thread_id: row.thread_id,
+      view: mailbox || null,
+    }
+    if (mailbox === 'search' && row.match_id) input.match = row.match_id
+    return input
+  },
+})
+watch(threadRows, keptRead.keep)
 
-const threadsResource = computed(() => (mailbox === 'search' ? searchResults : threads))
-
-// The Trash/Junk "auto-deleted after 30 days" banner is about the whole mailbox, so show it whenever the
-// mailbox has threads — or a filter is applied (the filtered view may be empty while the mailbox isn't).
-// The layout below reserves height for it only when it's actually rendered, so the two stay in sync.
 const showDeleteBanner = computed(
-	() =>
-		[mailboxIds.trash, mailboxIds.junk].includes(mailbox) &&
-		!threadsResource.value.data?.loading &&
-		(!!threadsResource.value.data?.length || !!filter.value) &&
-		(showReadingPane.value || !threadID),
+  () =>
+    [store.mailboxIds.trash, store.mailboxIds.junk].includes(mailbox) &&
+    !!mailboxObj.value?.total_emails &&
+    (showReadingPane.value || !threadID),
 )
 
-// ── Append fetches ──────────────────────────────────────────────────────────────────────────────
-// The other half of the two fetch paths that write `threadsResource.value.data`: the reset resources
-// above replace it (start:0), these push the next window onto it (via appendThreads). Kept separate so
-// createResource's replace-on-reload never fights the append.
-
-const loadMoreThreads = createResource({
-	url: 'suite.mail.api.mail.get_threads',
-	makeParams: () => ({
-		account: store.accountId,
-		mailbox,
-		limit: PAGE_LENGTH + 1,
-		start: threadsResource.value.data.length,
-		filter_by: filter.value,
-	}),
-	onSuccess: (data: [Thread[], string]) => appendThreads(data[0]),
-	onError: () => (loadingMore.value = false),
-})
-
-const loadMoreSearch = createResource({
-	url: 'suite.mail.api.mail.search_mails',
-	makeParams: () => ({
-		account: store.accountId,
-		filter: searchFilter(),
-		limit: PAGE_LENGTH + 1,
-		start: threadsResource.value.data.length,
-		all_accounts: isAllAccountsSearch.value,
-	}),
-	onSuccess: (data: [Thread[], number]) => appendThreads(data[0]),
-	onError: () => (loadingMore.value = false),
-})
-
-// Keep infinite scroll alive while the rendered list is too short to scroll (see topUpIfShort). Must
-// stay below groupedRows: `watch` evaluates its source at setup.
 watch(groupedRows, topUpIfShort)
 
-const isLoading = computed(() => {
-	// Search is one page: its header (input + filter chips) mounts immediately and stays put
-	// across query changes — loading shows inline in the list area, never as the full spinner.
-	// Checked first: entering the route resets isMailboxLoaded, which must not blank the view.
-	if (mailbox === 'search') return false
-	if (!isMailboxLoaded.value) return true
-	if (emptyMailbox.loading) return true
-	if (refillPending.value) return true
-	return !threadsResource.value.data.length && threadsResource.value?.loading
-})
-
-// Reset-to-top: refetch only the first window, replacing the loaded list and scrolling to the top
-// (via onResetSuccess). Bumping `epoch` discards any append/refresh still in flight. Used for
-// mailbox/account switch, filter change, undo, and empty-mailbox.
 const resetThreads: (reloadMailboxes?: boolean, mailboxRoles?: MailboxRole[]) => void = (
-	reloadMailboxes = true,
-	mailboxRoles = [],
+  reloadMailboxes = true,
+  mailboxRoles = [],
 ) => {
-	if (mailboxRoles.length && !mailboxRoles.map((m) => mailboxIds[m]).includes(mailbox)) return
+  if (mailboxRoles.length && !mailboxRoles.map((m) => store.mailboxIds[m]).includes(mailbox)) return
 
-	// This reload supersedes any pending refill (its own, or an interrupting mailbox switch); from here
-	// the resource's `loading` drives isLoading, so the flag has done its job.
-	refillPending.value = false
-	beginReset()
-	resetSelections()
-	// Clear the previous search's count so the header doesn't show a stale total while the new fetch runs.
-	if (mailbox === 'search') {
-		searchTotal.value = null
-		// No query yet (the Search tab's landing state): skip the fetch and settle the count
-		// so nothing sits on "Searching…".
-		if (!hasSearchQuery.value) {
-			searchTotal.value = 0
-			return
-		}
-	}
-	threadsResource.value.reload()
-	if (reloadMailboxes) mailboxes.reload()
+  refillPending.value = false
+  resetSelections()
+  if (mailbox === 'search') {
+    searchTotal.value = null
+    if (!hasSearchQuery.value) {
+      searchTotal.value = 0
+      return
+    }
+  }
+  const asked = JSON.stringify(route.query)
+  void refetchThreads().then(() => {
+    if (mailbox === 'search' && JSON.stringify(route.query) === asked)
+      searchTotal.value = searchResults.total ?? null
+  })
+  if (reloadMailboxes) void store.refreshCounts()
 }
 
-// The composer lives in the layout now, above every route, so it has no view to hand an event to —
-// it announces a send or a draft saved instead (see useListReload). Drafts and Sent are the two lists
-// that answer: everywhere else the mail it wrote does not belong.
-watch(listReloadRequest, () => resetThreads(true, ['drafts', 'sent']))
+watch(listReloadRequest, () => {
+  const answering = [store.mailboxIds.drafts, store.mailboxIds.sent]
+  if (answering.includes(mailbox)) refreshThreads()
+})
+watch(rowReloadRequest, (request) => {
+  if (threadRows.value.some((row) => row.thread_id === request?.threadId)) refreshThreads()
+})
+watch(screener.version, () => refreshThreads(false))
 
-// Check for new mail without losing the reader's place: refetch the newest window and prepend only the
-// threads not already loaded (see onResetSuccess), keeping scroll position and the loaded rows. Used by
-// the Refresh button, the periodic poll, and the new-mail socket. Selections are preserved.
-const refreshThreads = (reloadMailboxes = true) => {
-	if (!beginRefresh()) return
-	threadsResource.value.reload()
-	if (reloadMailboxes) mailboxes.reload()
-}
+const refreshThreads = (reloadMailboxes = true) =>
+  Promise.all([refreshList(), reloadMailboxes && store.refreshCounts()])
 
-// After an optimistic action whose threads stay in the list (add-to-mailbox, or a move that leaves
-// copies in the current mailbox): refresh selections + sidebar counts only, never refetch the list.
+const retryList = () => void refetchThreads()
+onScopeDispose(onRunSettled(() => refreshThreads()))
+
 const syncAfterAction = () => {
-	resetSelections()
-	mailboxes.reload()
+  resetSelections()
+  mailboxes.refetch().catch(() => {})
 }
 
-// Drops threads from the loaded list optimistically and returns the removed rows (so an undo can put
-// them back). Their server rows leave the current view too, so the append offset (data.length) stays
-// aligned.
-const removeThreadsFromList = (thread_ids: string[]): Thread[] => {
-	const data = threadsResource.value.data ?? []
-	const removed = data.filter((thread: Thread) => thread_ids.includes(thread.thread_id))
-	threadsResource.value.data = data.filter(
-		(thread: Thread) => !thread_ids.includes(thread.thread_id),
-	)
-	// Suppress re-insertion by an in-flight refresh/append until the server-side removal lands.
-	suppressRemoved(thread_ids)
-	// If this emptied the list but more exist, a refill is coming (refillIfEmpty, once the mutation
-	// lands) — flag it so the empty state doesn't flash in the meantime.
-	if (!threadsResource.value.data.length && hasMore.value) refillPending.value = true
-	return removed
+const removedFrom = new WeakMap<Thread, number>()
+const removeThreadsFromList = (ids: string[]): Thread[] => {
+  const list = threadRows.value
+  const removed = list.filter((row) => ids.includes(row.thread_id))
+  const at = keptRead.current()
+  removed.forEach((row) => removedFrom.set(row, at))
+  keptRead.release(ids)
+  restoredRows.leaving(removed, list)
+  return removed
 }
-
-// When an optimistic removal empties the loaded list while more threads exist server-side (e.g. select
-// all + delete/move), refetch the first window so the view refills — the sentinel unmounts with an empty
-// list and couldn't otherwise re-trigger a load. Must run *after* the server mutation lands: a reset
-// mid-request refetches start:0 and gets the same not-yet-removed rows back (they'd reappear).
 const refillIfEmpty = () => {
-	if (!threadsResource.value.data.length && hasMore.value) resetThreads()
-	// resetThreads sets the resource loading (so isLoading holds the spinner from here); clear the flag.
-	refillPending.value = false
+  refillPending.value = false
 }
-
-// Re-insert threads (after undoing a move/junk) at their correct position by received_at, so they
-// return to where they were instead of jumping to the top. Scroll stays put — the browser's
-// scroll-anchoring holds the viewport as rows reappear above it.
-const restoreThreadsToList = (restored: Thread[]) => {
-	if (!restored.length) return
-	// Rows are back (removal failed / undo), so no refill is coming — drop the pending-refill hold.
-	refillPending.value = false
-	// A restored thread should be visible again — lift any removal suppression.
-	unsuppressRemoved(restored.map((t: Thread) => t.thread_id))
-	const list = [...(threadsResource.value.data ?? [])]
-	const present = new Set(list.map((t: Thread) => t.thread_id))
-	for (const thread of restored) {
-		if (present.has(thread.thread_id)) continue
-		// The list is sorted newest-first; drop the thread before the first older row.
-		const idx = list.findIndex((t: Thread) => t.received_at < thread.received_at)
-		idx === -1 ? list.push(thread) : list.splice(idx, 0, thread)
-	}
-	threadsResource.value.data = list
+const restoreThreadsToList = (rows: Thread[], inverted?: Promise<unknown>) => {
+  for (const row of rows) {
+    const at = removedFrom.get(row)
+    if (at !== undefined) keptRead.restore([row], at)
+  }
+  if (inverted) restoredRows.hold(rows, inverted)
+  else void refetchThreads()
 }
-
 watch(
-	() => [mailbox, accountId],
-	(_new, old) => {
-		// Opening a result in an all-accounts search switches the route's account (so the reading pane
-		// loads the thread from the right account) while the mailbox stays 'search'. The merged list spans
-		// every account, so a mere account switch mustn't reset it — keep the results and scroll position.
-		if (isAllAccountsSearch.value && mailbox === 'search' && old?.[0] === 'search') return
-
-		isMailboxLoaded.value = false
-		threadsResource.value.data = []
-		reloadFilter()
-		focusedRowKey.value = undefined
-		collapsedGroups.value = []
-		// Stacks re-collapse on a mailbox switch. Note a *filter* change deliberately doesn't clear
-		// this: stale ids are inert (a run is expanded only if one of its current members is listed),
-		// and keeping them means toggling Unread→All doesn't re-collapse a stack you just opened.
-		expandedStacks.value = new Set()
-		resetThreads(false)
-	},
-	{ immediate: true },
+  () => [mailbox, accountId],
+  (_new, old) => {
+    if (isAllAccountsSearch.value && mailbox === 'search' && old?.[0] === 'search') return
+    reloadFilter()
+    focusedRowKey.value = undefined
+    collapsedGroups.value = []
+    expandedStacks.value = new Set()
+    resetThreads(false)
+  },
+  {
+    immediate: true,
+  },
 )
 
-// Periodically refresh the mailbox list (keeps sidebar counts current), then merge in new threads only
-// when the mailbox's message count actually changed — so a quiet mailbox isn't touched (and the reader
-// isn't disturbed) every 30s.
-//
-// Messages, not threads: a reply landing in a thread that's already here leaves total_threads flat, so
-// gating on that count made this backstop blind to exactly the arrivals the socket exists to deliver.
 const pollForChanges = async () => {
-	const prevTotal = mailboxObj.value?.total_emails
-	await mailboxes.reload()
-	if (mailboxObj.value?.total_emails !== prevTotal) refreshThreads(false)
+  const prevTotal = mailboxObj.value?.total_emails
+  await store.refreshCounts()
+  if (mailboxObj.value?.total_emails !== prevTotal) refreshThreads(false)
 }
 
-// Mail was read, moved or deleted somewhere else (another device, another tab). Which mailboxes it
-// touched isn't known — a deleted mail can no longer be asked — so every list refreshes.
 const onMailChanged = () => refreshThreads()
-
+const onNewMail = (updatedMailboxes: string[]) => {
+  if (
+    [mailbox, store.mailboxIds.sent, store.mailboxIds.drafts].some(
+      (id) => id && updatedMailboxes.includes(id),
+    )
+  )
+    refreshThreads()
+}
 onMounted(() => {
-	window.addEventListener('keydown', handleKeyDown)
-	window.addEventListener('keyup', handleKeyUp)
-	reloadInterval.value = setInterval(pollForChanges, 30000)
-
-	socket.on('new_mail_created', (updatedMailboxes: string[]) => {
-		if (updatedMailboxes.includes(mailbox)) refreshThreads()
-	})
-	socket.on('mail_changed', onMailChanged)
-
-	socket.on('mail_exchange_completed', (payload: { success: boolean; message: string }) =>
-		raiseToast(payload.message, payload.success ? 'success' : 'error'),
-	)
-
-	socket.on('calendar_exchange_completed', (payload: { success: boolean; message: string }) =>
-		raiseToast(payload.message, payload.success ? 'success' : 'error'),
-	)
+  window.addEventListener('keydown', handleKeyDown)
+  reloadInterval.value = setInterval(pollForChanges, 30000)
+  socket.on('new_mail_created', onNewMail)
+  socket.on('mail_changed', onMailChanged)
+  socket.on('mail_exchange_completed', (payload: { success: boolean; message: string }) =>
+    raiseToast(payload.message, payload.success ? 'success' : 'error'),
+  )
+  socket.on('calendar_exchange_completed', (payload: { success: boolean; message: string }) =>
+    raiseToast(payload.message, payload.success ? 'success' : 'error'),
+  )
 })
-
 onUnmounted(() => {
-	window.removeEventListener('keydown', handleKeyDown)
-	window.removeEventListener('keyup', handleKeyUp)
-	if (reloadInterval.value) clearInterval(reloadInterval.value)
-	socket.off('mail_changed', onMailChanged)
-	// Leaving the mailbox drops any pending undo so a lingering toast can't undo into another view.
-	dropViewUndo()
+  window.removeEventListener('keydown', handleKeyDown)
+  if (reloadInterval.value) clearInterval(reloadInterval.value)
+  socket.off('new_mail_created', onNewMail)
+  socket.off('mail_changed', onMailChanged)
+  dropViewUndo()
 })
+
+const mailboxInUrl = () => mailboxParam(mailbox, mailboxes.data)
 
 const goToMailbox = () =>
-	router.push({ name: 'mail-mailbox', params: { accountId, mailbox }, query: route.query })
+  router.push({
+    name: 'mail-mailbox',
+    params: { accountId, mailbox: mailboxInUrl() },
+    query: route.query,
+  })
 
 const goToThread = (threadID: string) => {
-	threadSlide.value = pendingThreadSlide
-	if (threadID)
-		router.push({ name: 'mail-mail', params: { accountId, mailbox, threadID }, query: route.query })
+  if (threadID)
+    return router.push({
+      name: 'mail-mail',
+      params: { accountId, mailbox: mailboxInUrl(), threadID },
+      query: route.query,
+    })
 }
-
 const goToThreadByOffset = (offset: number) => {
-	const next = threadByOffset(offset)
-	if (next) return goToThread(next)
-	loadMoreThenOpenEdge(offset, 'open')
+  const next = threadByOffset(offset)
+  if (next) return goToThread(next)
+  loadMoreThenOpenEdge(offset, 'open')
 }
 
-// Swipe on the open thread (mobile): left → next thread, right → previous.
 const {
-	onTouchStart: onThreadTouchStart,
-	onTouchMove: onThreadTouchMove,
-	onTouchEnd: onThreadTouchEnd,
-} = useSwipeNav(
-	() => isMobile.value && !!threadID,
-	(offset) => {
-		// Arms the paging animation for this navigation only — goToThread consumes it, so
-		// taps/arrows (which never set it) keep swapping instantly.
-		pendingThreadSlide = offset > 0 ? 'page-next' : 'page-prev'
-		goToThreadByOffset(offset)
-		pendingThreadSlide = ''
-	},
-)
-
-// MailThread's slide name while a swipe navigation renders; cleared on its slide-done
-// (and left empty for every other thread change, which should swap instantly).
-const threadSlide = ref('')
-let pendingThreadSlide = ''
-
-// Down the list first, then up: triaging from the oldest mail lives at the bottom, where there is
-// never anything below (see neighbourAfterRemoval). Only an emptied list falls back to the mailbox.
-const goToNextThreadOrMailbox = (excludedThreads: string[] = []) => {
-	const next = neighbourAfterRemoval(
-		threadIDs.value,
-		threadIDs.value.indexOf(threadID),
-		(id) => !excludedThreads.includes(id),
-	)
-	if (next) goToThread(next)
-	else goToMailbox()
-}
-
-// Actions
-
-const {
-	handleSetSeen,
-	handleSyncUnseen,
-	setFlaggedByThreadIDs,
-	handleMoveThreads,
-	handleSetSpamStatus,
-	handleAddThreadsToMailbox,
-	handleRemoveThreadsFromMailbox,
-	junkOrDeleteThreads,
-	handleMailMove,
-	handleMailSpam,
-	handleMailDelete,
-	setFlagged,
-	selectedRows,
-	moveToOptions,
-	addToOptions,
-	removeFromOptions,
-	showMoveTo,
-	showAddTo,
-	showRemoveFrom,
-	showJunkOrDeleteThreads,
-	junkOrDeleteThreadsOptions,
-} = useThreadActions({
-	threadsResource,
-	mailbox: computed(() => mailbox),
-	threadID: computed(() => threadID),
-	selections,
-	mailThreadRef,
-	resetThreads,
-	syncAfterAction,
-	removeThreadsFromList,
-	restoreThreadsToList,
-	refillIfEmpty,
-	goToMailbox,
-	goToNextThreadOrMailbox,
+  swipe: threadSwipe,
+  slots: threadPanes,
+  holdPane: holdThreadPane,
+  openPane: mailThreadRef,
+  onTouchStart: onThreadTouchStart,
+  onTouchMove: onThreadTouchMove,
+  onTouchEnd: onThreadTouchEnd,
+  onTouchCancel: onThreadTouchCancel,
+} = useThreadSwipe<InstanceType<typeof MailThread>, Thread>({
+  enabled: () => isMobile.value && !!threadID,
+  open: () => threadID,
+  byOffset: threadByOffset,
+  rowOf: (id) => loadedRow(id),
+  step: goToThreadByOffset,
 })
 
-// ── Dragging threads onto a folder ────────────────────────────────────────────────────────────────
-// A drop is the same act as picking a folder from the "Move to" menu, so it runs the same handler —
-// undo snapshot, Junk diversion and toast included. The sidebar owns the drop; it borrows the move
-// from here, since only the view knows how to perform one.
-const threadDrag = useThreadDrag()
+const goToNextThreadOrMailbox = (excludedThreads: string[] = [], listed = threadIDs.value) => {
+  const next = neighbourAfterRemoval(
+    listed,
+    listed.indexOf(threadID),
+    (id) => !excludedThreads.includes(id),
+  )
+  if (next) goToThread(next)
+  else goToMailbox()
+}
 
+const {
+  handleSetSeen,
+  handleSyncUnseen,
+  setFlaggedByThreadIDs,
+  handleMoveThreads,
+  handleArchiveThreads,
+  handleUnarchiveThreads,
+  snoozeThreads,
+  unsnoozeThreads,
+  handleSetSpamStatus,
+  handleAddThreadsToMailbox,
+  handleRemoveThreadsFromMailbox,
+  junkOrDeleteThreads,
+  handleMailMove,
+  handleMailSpam,
+  handleMailDelete,
+  setFlaggedSubmit,
+  selectedRows,
+  moveToOptions,
+  folderOptions,
+  showMoveTo,
+  showJunkOrDeleteThreads,
+  junkOrDeleteThreadsOptions,
+} = useThreadActions({
+  rows: threadRows,
+  mailbox: computed(() => mailbox),
+  threadID: computed(() => threadID),
+  selections,
+  mailThreadRef,
+  resetThreads,
+  syncAfterAction,
+  removeThreadsFromList,
+  restoreThreadsToList,
+  refillIfEmpty,
+  goToMailbox,
+  goToNextThreadOrMailbox,
+})
+
+const threadDrag = useThreadDrag()
 onMounted(() => threadDrag.setMoveHandler(handleMoveThreads))
 onUnmounted(() => threadDrag.setMoveHandler(null))
 
-/**
- * What the drag carries. Dragging a row that is part of the selection takes the
- * whole selection with it; dragging one outside it takes that row alone and
- * leaves the selection untouched — the same reading every file manager gives
- * the gesture, and the alternative (always the selection) silently moves mail
- * the reader never pointed at.
- *
- * Rows are undraggable in an all-accounts search, alongside `selectable`, and
- * for the same reason: the move below runs against the active account, while
- * those rows can belong to any. There is no cross-account handler to route to
- * either — the ones above work by reading a role off the row's own account
- * (`mail.archive`, `mail.trash`), and the folder being dropped on is one of
- * *this* account's, which another account has no counterpart for.
- */
 const startThreadDrag = (thread: Thread, e: DragEvent) => {
-	const dragged = selections.value.includes(thread.thread_id) ? selectedRows.value : [thread]
-	// The folders these rows are already in ride along, so the sidebar can rule them out as targets
-	// without holding the list itself.
-	threadDrag.start(
-		dragged.map((t) => t.thread_id),
-		commonMailboxIds(dragged),
-		e,
-	)
+  const dragged = selections.value.includes(thread.thread_id) ? selectedRows.value : [thread]
+  threadDrag.start(
+    dragged.map((t) => t.thread_id),
+    commonMailboxIds(dragged),
+    e,
+  )
 }
 
-// ── Cross-account search row actions ──────────────────────────────────────────────────────────────
-// In an all-accounts search the merged rows can belong to any account, so the shared handlers above
-// (which target the single active account) can't drive them. These act on each row's own account via
-// stateless call()s — mirroring the All Inboxes view — with the active account left untouched. Star and
-// read/unread update optimistically in place; archive/trash re-run the search on success, since a
-// result's membership is server-determined (an archived mail may still match the query). Delete is
-// account-agnostic (it targets Mail Message names), so it stays on the shared junk/delete flow below.
 const crossAccountSetSeen = (mail: Thread, seen: boolean) => {
-	if (mail.seen === (seen ? 1 : 0)) return
-	mail.seen = seen ? 1 : 0
-	call('suite.mail.api.mail.set_mails_seen', { account: mail.account, ids: [mail.id], seen })
-		.then(() => mailboxes.reload())
-		.catch((error) => {
-			mail.seen = seen ? 0 : 1 // revert the optimistic update
-			raiseToast(error?.messages?.[0] || error?.message, 'error')
-		})
+  if (mail.seen === (seen ? 1 : 0)) return
+  mail.seen = seen ? 1 : 0
+  client
+    .mutation(api.mail.messages.seen, {
+      account: mail.account,
+      ids: [mail.id],
+      seen,
+    })
+    .then(() => mailboxes.refetch().catch(() => {}))
+    .catch((error) => {
+      mail.seen = seen ? 0 : 1
+      raiseError(error)
+    })
 }
-
 const crossAccountSetFlagged = (mail: Thread, flagged: boolean) => {
-	if (mail.flagged === (flagged ? 1 : 0)) return
-	mail.flagged = flagged ? 1 : 0
-	call('suite.mail.api.mail.set_flagged', {
-		account: mail.account,
-		ids: [mail.id],
-		flagged,
-	}).catch((error) => {
-		mail.flagged = flagged ? 0 : 1 // revert the optimistic update
-		raiseToast(error?.messages?.[0] || error?.message, 'error')
-	})
+  if (mail.flagged === (flagged ? 1 : 0)) return
+  mail.flagged = flagged ? 1 : 0
+  client
+    .mutation(api.mail.messages.flag, {
+      account: mail.account,
+      ids: [mail.id],
+      flagged,
+    })
+    .catch((error) => {
+      mail.flagged = flagged ? 0 : 1
+      raiseError(error)
+    })
 }
-
 const crossAccountMoveOut = (
-	mail: Thread,
-	target: string | undefined,
-	loading: string,
-	success: string,
-	missing: string,
+  mail: Thread,
+  target: string | undefined,
+  loading: string,
+  success: string,
+  missing: string,
 ) => {
-	if (!target) return raiseToast(missing, 'error')
-	raisePromiseToast(
-		() =>
-			call('suite.mail.api.mail.move_mails', {
-				account: mail.account,
-				ids: [mail.id],
-				mailbox: target,
-				clear_junk: true,
-			}).then(() => resetThreads(false)),
-		loading,
-		success,
-	)
+  if (!target) return raiseToast(missing, 'error')
+  raisePromiseToast(
+    () =>
+      client
+        .mutation(api.mail.messages.move, {
+          account: mail.account,
+          ids: [mail.id],
+          mailbox: target,
+          clear_junk: true,
+        })
+        .then(() => resetThreads(false)),
+    loading,
+    success,
+  )
 }
 
-// Route a list row's action to the cross-account handler in an all-accounts search, else to the shared
-// active-account handler (keeping single-account search behaviour identical).
 const rowSetSeen = (mail: Thread, seen: boolean) =>
-	isAllAccountsSearch.value
-		? crossAccountSetSeen(mail, seen)
-		: handleSetSeen({ [Number(seen)]: [mail.thread_id] })
+  isAllAccountsSearch.value
+    ? crossAccountSetSeen(mail, seen)
+    : handleSetSeen({
+        [Number(seen)]: [mail.thread_id],
+      })
 
 const rowSetFlagged = (mail: Thread, flagged: boolean) =>
-	isAllAccountsSearch.value
-		? crossAccountSetFlagged(mail, flagged)
-		: setFlaggedByThreadIDs([mail.thread_id], flagged)
+  isAllAccountsSearch.value
+    ? crossAccountSetFlagged(mail, flagged)
+    : setFlaggedByThreadIDs([mail.thread_id], flagged)
 
-const rowArchive = (mail: Thread) =>
-	isAllAccountsSearch.value
-		? crossAccountMoveOut(
-				mail,
-				mail.archive,
-				__('Archiving...'),
-				__('Thread archived.'),
-				__('No Archive folder for this account.'),
-			)
-		: mailbox === mailboxIds.sent
-			? handleAddThreadsToMailbox(mailboxIds.archive, [mail.thread_id])
-			: handleMoveThreads({ [mailboxIds.archive]: [mail.thread_id] })
+const rowArchive = (mail: Thread) => {
+  if (isAllAccountsSearch.value)
+    return crossAccountMoveOut(
+      mail,
+      mail.archive,
+      __('Archiving…'),
+      __('Conversation archived'),
+      __('No Archive folder for this account'),
+    )
+  return handleArchiveThreads([mail.thread_id])
+}
 
-const rowTrash = (mail: Thread) =>
-	isAllAccountsSearch.value
-		? crossAccountMoveOut(
-				mail,
-				mail.trash,
-				__('Moving to Trash...'),
-				__('Thread moved to Trash.'),
-				__('No Trash folder for this account.'),
-			)
-		: handleMoveThreads({ [mailboxIds.trash]: [mail.thread_id] })
-
-// A stack's hover actions apply to its whole run in one operation — one request, one toast, one undo,
-// rather than N of each. The row's own tooltips name the count. These take the same paths as the
-// selection toolbar's bulk actions, and are safe to key off the active account because stacks are
-// disabled in all-accounts search (see stackingEnabled).
+const rowTrash = (mail: Thread) => {
+  if (isAllAccountsSearch.value)
+    return crossAccountMoveOut(
+      mail,
+      mail.trash,
+      __('Moving to Trash…'),
+      __('Conversation moved to Trash'),
+      __('No Trash folder for this account'),
+    )
+  return handleMoveThreads({ [store.mailboxIds.trash]: [mail.thread_id] })
+}
 
 const stackIDs = (threads: Thread[]) => threads.map((t) => t.thread_id)
-
 const stackSetSeen = (threads: Thread[], seen: boolean) =>
-	handleSetSeen({ [Number(seen)]: stackIDs(threads) })
-
-const stackArchive = (threads: Thread[]) =>
-	mailbox === mailboxIds.sent
-		? handleAddThreadsToMailbox(mailboxIds.archive, stackIDs(threads))
-		: handleMoveThreads({ [mailboxIds.archive]: stackIDs(threads) })
-
+  handleSetSeen({
+    [Number(seen)]: stackIDs(threads),
+  })
+const stackArchive = (threads: Thread[]) => handleArchiveThreads(stackIDs(threads))
 const stackTrash = (threads: Thread[]) =>
-	handleMoveThreads({ [mailboxIds.trash]: stackIDs(threads) })
-
+  handleMoveThreads({
+    [store.mailboxIds.trash]: stackIDs(threads),
+  })
 const stackDelete = (threads: Thread[]) => junkOrDeleteThreads(stackIDs(threads), false)
-
 const showEmptyMailbox = ref(false)
-
-const emptyMailbox = createResource({
-	url: 'suite.mail.api.mail.empty_user_mailbox',
-	makeParams: () => ({ account: store.accountId, mailbox }),
-	onSuccess: () => {
-		threadsResource.value.data = []
-		raiseToast(__('{0} emptied.', [mailboxName.value]))
-		resetThreads()
-	},
-	onError: (error) => raiseToast(error.message, 'error'),
-})
-
+const emptyMailbox = useMutation(api.mail.mailboxes.empty)
+async function emptyMailboxSubmit() {
+  const input: InputOf<typeof api.mail.mailboxes.empty> = {
+    account: store.accountId,
+    mailbox,
+  }
+  await emptyMailbox.run(input)
+  raiseToast(__('{0} emptied', [mailboxName.value]))
+  resetThreads()
+}
+const emptyMailboxCount = computed(() => mailboxObj.value?.total_emails ?? 0)
 const emptyMailboxOptions = computed(() => ({
-	title: __('Empty {0}', [mailboxName.value]),
-	message: __(`Are you sure you want to empty the contents of this mailbox?`),
-	icon: 'lucide-alert-triangle', theme: 'amber',
-	actions: [
-		{
-			label: __('Confirm'),
-			variant: 'solid',
-			onClick: () => {
-				emptyMailbox.submit()
-				showEmptyMailbox.value = false
-			},
-		},
-	],
+  title: __('Empty {0}?', [mailboxName.value]),
+  message:
+    emptyMailboxCount.value > 1
+      ? __('All {0} messages in {1} are deleted permanently. This can’t be undone.', [
+          emptyMailboxCount.value,
+          mailboxName.value,
+        ])
+      : __('Everything in {0} is deleted permanently. This can’t be undone.', [mailboxName.value]),
+  icon: 'lucide-alert-triangle',
+  theme: 'red' as const,
+  actions: [
+    { label: __('Cancel'), variant: 'subtle' as const },
+    {
+      label: __('Delete forever'),
+      variant: 'solid' as const,
+      theme: 'red' as const,
+      onClick: () => {
+        emptyMailboxSubmit()
+        showEmptyMailbox.value = false
+      },
+    },
+  ],
 }))
 
-// UI formatting
-
 const mailboxName = computed(() => {
-	switch (mailbox) {
-		case 'starred':
-			return __('Starred')
-		case 'search':
-			return __('Search')
-		default:
-			return mailboxObj.value?._name
-	}
+  switch (mailbox) {
+    case 'starred':
+      return __('Starred')
+    case 'search':
+      return __('Search')
+    default:
+      return mailboxObj.value?._name ?? ''
+  }
 })
-const unreadThreadsPrefix = computed(() =>
-	mailboxObj.value?.unread_threads ? `(${mailboxObj.value.unread_threads})` : '',
+const unreadThreads = computed(() =>
+  shownUnread(mailboxObj.value?.role, mailboxObj.value?.unread_threads),
 )
-
-const currentThread = computed(() =>
-	threadsResource.value?.data?.find((t: Thread) => t.thread_id === threadID),
+const unreadThreadsPrefix = computed(() => (unreadThreads.value ? `(${unreadThreads.value})` : ''))
+const loadedRow = (id?: string) => threadRows.value?.find((t: Thread) => t.thread_id === id)
+const currentThread = computed(() => loadedRow(threadID))
+usePageTitle(() =>
+  threadID ? '' : appDocumentTitle(`${unreadThreadsPrefix.value} ${mailboxName.value}`, 'Mail'),
 )
-
-usePageMeta(() => {
-	if (threadID) return appPageMeta(currentThread.value?.subject || __('[No Subject]'), 'Mail')
-	return appPageMeta(`${unreadThreadsPrefix.value} ${mailboxName.value}`, 'Mail')
-})
-
 const title = computed(() => {
-	if (selections.value.length)
-		return selections.value.length === 1
-			? __('1 item selected')
-			: __('{0} items selected', [String(selections.value.length)])
-
-	if (mailbox === 'search') {
-		// Null until the current search resolves — show a neutral label rather than a stale/zero count.
-		if (searchTotal.value === null) return __('Searching…')
-		return searchTotal.value === 1
-			? __('1 result')
-			: __('{0} results', [String(searchTotal.value)])
-	}
-
-	return filterTitle.value
+  if (selections.value.length) return __('{0} selected', [String(selections.value.length)])
+  if (mailbox === 'search') return searchResultsLabel.value
+  return filterTitle.value
 })
 
-const threadCount = computed(() => {
-	const count = mailboxObj.value?.total_threads
-	return count ? count.toLocaleString() : ''
-})
+const { cards: categoryCards, ready: categoryCardsReady } = useCategoryCards(
+  () => mailbox === store.mailboxIds.inbox && 'account',
+  () => inboxTabs.value,
+)
 </script>
 
 <style scoped>
 .checkbox-hitbox:hover :deep(input[type='checkbox']) {
-	@apply shadow-sm;
-	border-color: var(--outline-gray-7);
+  @apply shadow-sm;
+  border-color: var(--outline-gray-7);
 }
-
-
 </style>

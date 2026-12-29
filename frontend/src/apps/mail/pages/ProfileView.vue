@@ -1,54 +1,62 @@
 <template>
-	<!--
-	  Profile as a page rather than a bottom sheet.
-
-	  The sheet made Profile the odd tab out — Inbox, Screener and Search navigate, Profile
-	  overlaid — and its Settings row was a pass-through to a page that then carried a Profile
-	  row of its own. As a page it can hold that settings list directly, so the tab lands where
-	  the sheet's Settings row used to lead: one destination instead of two, with the tab bar
-	  still underneath it and the other three tabs one tap away.
-	-->
-	<MobileProfilePage
-		:groups
-		:find-tab="findTab"
-		:accounts
-		:account-id="store.accountId"
-		always-show-accounts
-		:logout
-		@switch-account="switchAccount"
-	>
-		<!-- Same title row AND the same header box as the other tab destinations — this is
-		     one of the four, not a pushed page. The wrapper's paddings are copied verbatim
-		     from ScreenerView rather than trimmed to what this view needs: the two headers
-		     sit side by side in the tab bar, so they have to measure the same. Its sub-pages
-		     keep the compact back-chevron bar. -->
-		<template #header>
-			<header class="flex shrink-0 items-center justify-between border-b px-3 py-2.5 max-sm:p-0 sm:px-5">
-				<MobileTitleHeader class="min-w-0 flex-1" :title="__('Profile')" />
-			</header>
-		</template>
-	</MobileProfilePage>
+  <MobileProfilePage
+    :accounts
+    :account-id="store.accountId"
+    app="mail"
+    notifications-page
+    :all-accounts="{ active: showingAll, unread: unifiedInbox?.unread_threads }"
+    :unread="unifiedInbox?.unread_by_account"
+    :logout
+    @switch-account="onSwitchAccount"
+    @switch-to-all="onSwitchToAll"
+  >
+    <template #account>
+      <MailStorageCard />
+    </template>
+  </MobileProfilePage>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 
-import { useAccountSwitch } from '@/apps/mail/utils/composables'
-import { useSettingsTabs } from '@/apps/mail/composables/useSettingsTabs'
+import { api, client } from '@/api'
+import MailStorageCard from '@/apps/mail/components/mobile/MailStorageCard.vue'
 import { sessionStore } from '@/apps/mail/stores/session'
 import { userStore } from '@/apps/mail/stores/user'
-import MobileTitleHeader from '@/apps/mail/components/mobile/MobileTitleHeader.vue'
+import { useAccountSwitch } from '@/apps/mail/utils/composables'
+import { prefersUnified } from '@/apps/mail/utils/unifiedFolders'
 import MobileProfilePage from '@/components/MobileProfilePage.vue'
+import { whenIdle } from '@/platform/idle'
 
 const store = userStore()
 const { logout } = sessionStore()
 
-// Profile leaves the list — the identity card above it opens that tab instead.
-const { groups, findTab } = useSettingsTabs(['profile'])
+onMounted(() =>
+  whenIdle(() => {
+    const account = store.accountId
+    if (!account) return
+    for (const read of [
+      client.query(api.mail.settings.account, { account }),
+      client.query(api.mail.vacation.get, { account }),
+      client.query(api.mail.signatures.list),
+    ])
+      read.catch(() => undefined)
+  }),
+)
 
 const accounts = computed(() => store.userResource?.data?.accounts ?? [])
+const unifiedInbox = computed(() =>
+  store.unifiedFolders.data?.find((folder) => folder.slug === 'inbox'),
+)
 
-// Shared with the sidebar's account submenu. This route carries an accountId, so
-// switching stays on Profile with the new account (see useAccountSwitch).
-const { switchAccount } = useAccountSwitch()
+const { switchAccount, switchToAll } = useAccountSwitch()
+const showingAll = ref(prefersUnified())
+const onSwitchAccount = (accountId: string) => {
+  showingAll.value = false
+  void switchAccount(accountId)
+}
+const onSwitchToAll = () => {
+  showingAll.value = true
+  switchToAll()
+}
 </script>

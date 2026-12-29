@@ -21,6 +21,7 @@ from frappe.utils import (
     create_batch,
     get_datetime,
     get_datetime_str,
+    get_user_display_id,
     now,
     now_datetime,
     time_diff_in_seconds,
@@ -39,6 +40,7 @@ from suite.mail.doctype.mail_queue.payload import (
 )
 from suite.mail.doctype.user_account.user_account import is_jmap_account_belongs_to_user
 from suite.mail.jmap import (
+    MailAccountRefusedError,
     build_email_draft,
     build_submission_envelope,
     check_delayed_send,
@@ -51,17 +53,20 @@ from suite.mail.jmap import (
     never_applied,
 )
 from suite.mail.utils import get_config, log_mail_error
+from suite.mail.utils.delivery_status import is_suppressed_reply
 from suite.mail.utils.dt import parsedate_to_datetime
 from suite.mail.utils.html_to_text import html_to_text, to_flowed
+from suite.mail.utils.quoted_content import unlink_lookalike_links
 from suite.mail.utils.user import is_jmap_configured
 from suite.utils.permissions import OwnerFromUser
 from suite.utils.user import is_administrator
 from suite.utils.validation import JSONList, parse
 
-# What a row records in place of the server's answer when the request carrying the mail got
-# none, and when it got one that could not be worked through here.
 _UNCONFIRMED = "unconfirmed"
 _UNPROCESSED = "unprocessed"
+_ACCOUNT_REFUSED = "accountRefused"
+MIN_HOLD_SECONDS = 2
+RATE_LIMIT_MINUTES = 1
 
 
 class MailQueue(OwnerFromUser, Document):
@@ -99,7 +104,9 @@ class MailQueue(OwnerFromUser, Document):
         priority: DF.Literal["", "Low", "Normal", "High"]
         queued_at: DF.Datetime | None
         raw_message: DF.Code | None
+        reaction: DF.Data | None
         recipients: DF.JSON | None
+        refused_recipients: DF.JSON | None
         reply_to: DF.JSON | None
         retries: DF.Int
         save_as_draft: DF.Check
@@ -160,7 +167,7 @@ class MailQueue(OwnerFromUser, Document):
             if not has_file_permission(file, "read", user=user):
                 frappe.throw(
                     _("User {0} do not have permission to access the file <code>{1}</code>.").format(
-                        frappe.bold(user or frappe.session.user), name or file_url
+                        frappe.bold(get_user_display_id(user)), name or file_url
                     )
                 )
 
@@ -183,10 +190,11 @@ class MailQueue(OwnerFromUser, Document):
             if kwargs.get(field):
                 setattr(doc, field, json.dumps(kwargs[field]))
 
-        doc.html_body = kwargs.html_body
+        doc.html_body = unlink_lookalike_links(kwargs.html_body)
         doc.text_body = (
-            to_flowed(kwargs.text_body) if kwargs.text_body else html_to_text(kwargs.html_body, flowed=True)
+            to_flowed(kwargs.text_body) if kwargs.text_body else html_to_text(doc.html_body, flowed=True)
         ) or None
+        doc.reaction = kwargs.reaction
         doc.forwarded_from_id = kwargs.forwarded_from_id
         doc.message_id = kwargs.message_id
         doc.id = kwargs.id
@@ -232,14 +240,23 @@ class MailQueue(OwnerFromUser, Document):
 
     @property
     def _hold_until(self) -> int | None:
-        """Returns the scheduled delivery time as epoch seconds (the RFC 4865 HOLDUNTIL value), or None if not scheduled."""
+        """The RFC 4865 HOLDUNTIL value (epoch seconds), or None when not scheduled or when Send At
+        is no longer at least `MIN_HOLD_SECONDS` ahead.
+
+        The server refuses a HOLDUNTIL in the past, so a retry or slow attempt that reaches it after
+        Send At is sent straight away instead of failing on every attempt.
+        """
 
         if not self.send_at:
             return None
 
+        send_at = get_datetime(self.send_at)
+        if send_at <= add_to_date(now_datetime(), seconds=MIN_HOLD_SECONDS):
+            return None
+
         from suite.utils.dt import convert_to_utc
 
-        return int(convert_to_utc(get_datetime(self.send_at)).timestamp())
+        return int(convert_to_utc(send_at).timestamp())
 
     @property
     def identity(self) -> dict:
@@ -320,6 +337,27 @@ class MailQueue(OwnerFromUser, Document):
                 return content.decode("utf-8")
 
     @property
+    def is_rate_limited(self) -> bool:
+        """Whether the server refused the submission only because the sender is over its per-minute
+        limit, a refusal that lifts on its own."""
+
+        if self.status != "Failed to Submit":
+            return False
+
+        response = json_loads(self._response, default={})
+        return _is_rate_limit(_refusal(response.get("submit"), f"submit-{self.name}"))
+
+    @property
+    def refusals(self) -> list[dict]:
+        """The recipients the server refused when it took the submission: each one's email, SMTP
+        reply, and whether the address is suppressed after a hard bounce."""
+
+        return [
+            {**recipient, "suppressed": is_suppressed_reply(recipient["smtp_reply"])}
+            for recipient in json_loads(self.refused_recipients, default=[])
+        ]
+
+    @property
     def response(self) -> str | None:
         """Returns the indented JSON response."""
 
@@ -337,7 +375,6 @@ class MailQueue(OwnerFromUser, Document):
 
         data = None
         if "methodResponses" in response:
-            # Rows written before the jmaplib switch store the raw JMAP response.
             if self.status == "Failed to Draft":
                 data = response["methodResponses"][0][1].get("notCreated", {}).get(f"draft-{self.name}")
             elif self.status == "Failed to Submit":
@@ -347,7 +384,6 @@ class MailQueue(OwnerFromUser, Document):
         elif self.status == "Failed to Submit":
             data = _refusal(response.get("submit"), f"submit-{self.name}")
         else:
-            # Failed, with an answer on record: a call that may have been applied (see _process).
             data = (
                 response.get("error")
                 or (response.get("submit") or {}).get("error")
@@ -360,6 +396,9 @@ class MailQueue(OwnerFromUser, Document):
                 "the mailbox before sending it again."
             )
 
+        if data and data.get("type") == _ACCOUNT_REFUSED:
+            return _("Mail is turned off for your account. Contact your administrator.")
+
         if data and data.get("type") == _UNPROCESSED:
             return _(
                 "The mail server answered, but its answer could not be processed. The mail may "
@@ -367,7 +406,6 @@ class MailQueue(OwnerFromUser, Document):
             )
 
         if data:
-            # Only `type` is certain on a JMAP error; the rest is the server's to add.
             message = data["type"]
 
             if data.get("description"):
@@ -427,7 +465,9 @@ class MailQueue(OwnerFromUser, Document):
 
         if not is_jmap_configured(self.user):
             frappe.throw(
-                _("User {0} does not have JMAP settings configured.").format(frappe.bold(self.user)),
+                _("User {0} does not have JMAP settings configured.").format(
+                    frappe.bold(get_user_display_id(self.user))
+                ),
                 frappe.PermissionError,
             )
 
@@ -464,7 +504,6 @@ class MailQueue(OwnerFromUser, Document):
                 if _rcpt := message.get(rcpt_type):
                     for rcpt in _rcpt.split(","):
                         display_name, email = parseaddr(rcpt)
-                        # A trailing or doubled comma leaves a piece with no address in it.
                         if email:
                             recipients.append(
                                 {"type": rcpt_type, "display_name": display_name, "email": email}
@@ -515,7 +554,7 @@ class MailQueue(OwnerFromUser, Document):
         try:
             max_delay = get_max_delayed_send(get_account_client(self.account), self.account)
         except Exception:
-            pass  # best-effort; the server enforces its own limit at submission
+            pass
 
         check_delayed_send(time_diff_in_seconds(self.send_at, now()), max_delay)
 
@@ -526,8 +565,6 @@ class MailQueue(OwnerFromUser, Document):
             return
 
         if self.send_at:
-            # A scheduled email must outlive submission: cancel reverts it to Drafts and
-            # reschedule/send-now reference it by id, so never auto-destroy it.
             return
 
         if self.newsletter:
@@ -583,13 +620,9 @@ class MailQueue(OwnerFromUser, Document):
                     file_url=attachment.file_url, user=user, check_permission=attachment.is_private_file
                 )
                 size = file.file_size
-            # An attachment of unknown size leaves the total unknown, not smaller.
             octets = None if octets is None or size is None else octets + size
 
         if octets:
-            # The server's own ceiling on what one email may carry, refused here rather than after
-            # every attachment has been uploaded and the draft sent. Best-effort: with the server
-            # out of reach the mail is still queued, and the server applies its limit on sending.
             try:
                 check_attachment_size(
                     octets, get_mail_capability(get_account_client(self.account), self.account)
@@ -641,9 +674,10 @@ class MailQueue(OwnerFromUser, Document):
             self.in_reply_to = self.in_reply_to.strip("<>")
 
     def validate_in_reply_to_id(self) -> None:
-        """Validates the In Reply To ID."""
+        """Validates the In Reply To ID, the message marked answered once this one is sent. A
+        reaction leaves it unset: it answers nothing."""
 
-        if self.in_reply_to and not self.in_reply_to_id:
+        if self.in_reply_to and not self.in_reply_to_id and not self.reaction:
             try:
                 client = get_account_client(self.account)
                 with client.batch() as b:
@@ -680,7 +714,6 @@ class MailQueue(OwnerFromUser, Document):
             with client.batch() as b:
                 h = b.mail.email.get(ids=[self.forwarded_from_id], properties=["messageId"])
             emails = [e.to_wire() for e in h.result.items]
-            # JMAP returns messageId as a list of Message-ID strings (RFC 5322 msg-id values).
             if emails and (message_ids := emails[0].get("messageId")):
                 self.in_reply_to = message_ids[0].strip("<>")
         except Exception:
@@ -688,7 +721,7 @@ class MailQueue(OwnerFromUser, Document):
                 _("Failed to fetch forwarded email Message-ID"), frappe.get_traceback(with_context=True)
             )
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def retry(self) -> None:
         """Retries Create, Update or Submit the Email."""
 
@@ -710,15 +743,76 @@ class MailQueue(OwnerFromUser, Document):
 
         return fetch_blob(self.account, self.blob_id).decode("utf-8")
 
+    def _destroy_replaced_draft(self, client) -> None:
+        """Destroys the draft this row replaces, once the replacement exists.
+
+        Asked in the same call, the server destroyed it even when it refused the replacement, and
+        the user's draft was gone. A copy a failed destroy leaves behind is only logged.
+        """
+
+        try:
+            with client.batch() as b:
+                destroyed = b.mail.email.set(destroy=[self.id])
+            refusal = destroyed.result.not_destroyed.get(self.id)
+            if refusal and refusal.get("type") != "notFound":
+                raise ValueError(refusal)
+        except Exception:
+            log_mail_error(f"Mail Queue: could not destroy replaced draft {self.id}", frappe.get_traceback())
+        else:
+            self._forget_cached(self.id)
+
+    def _forget_cached(self, id: str) -> None:
+        """Drops the cache's copy of a message this row has changed on the server.
+
+        The cache keeps a message until it is told otherwise, and nothing else tells it of these
+        two: a draft that was replaced is gone, and a mail that was sent was a draft on the server
+        until its submission was taken - a read of its thread in that moment cached it as one, and
+        the thread went on showing a composer over a mail that had gone out. A read still on its
+        way with the draft does not cache it either (see `_note_written`).
+
+        A failure here is logged, and never the reason a mail that was sent reads as failed.
+        """
+
+        from suite.mail.doctype.mail_message.mail_message import _remove_cached_messages
+
+        try:
+            _remove_cached_messages(self.account, [id])
+        except Exception:
+            log_mail_error(f"Mail Queue: could not drop the cached copy of {id}", frappe.get_traceback())
+
+    def _get_refused_recipients(self, client, submission_id: str) -> list[dict]:
+        """The recipients the server refused while it took submission `submission_id`, each with
+        its SMTP reply.
+
+        A recipient refused at RCPT TO, such as an address suppressed after a hard bounce, does
+        not fail the submission and gets no bounce: it shows only in the submission's
+        deliveryStatus, which the answer to EmailSubmission/set leaves out. A failure to read it
+        is logged, and never the reason a mail that was sent reads as failed.
+        """
+
+        try:
+            with client.batch() as b:
+                h = b.submission.email_submission.get(ids=[submission_id], properties=["deliveryStatus"])
+            submissions = [s.to_wire() for s in h.result.items]
+        except Exception:
+            log_mail_error(
+                f"Mail Queue: could not read the delivery status of {submission_id}", frappe.get_traceback()
+            )
+            return []
+
+        delivery = (submissions[0].get("deliveryStatus") if submissions else None) or {}
+        return [
+            {"email": email, "smtp_reply": status.get("smtpReply") or ""}
+            for email, status in delivery.items()
+            if status.get("delivered") == "no"
+        ]
+
     def _process(self) -> None:
         """Create, Update or Submit the Email."""
 
         kwargs = {}
         draft_ref = f"draft-{self.name}"
         submit_ref = f"submit-{self.name}"
-        # Set once the request carrying the mail is on its way: from then on a failure no longer
-        # means the mail is not with the server. And once it is answered: a failure after that
-        # is one of working through the answer, not the server's.
         dispatched = answered = False
         submit_created = None
 
@@ -776,8 +870,6 @@ class MailQueue(OwnerFromUser, Document):
                             }
                         }
                     )
-                    if self.id:
-                        b.mail.email.set(destroy=[self.id])
                 else:
                     draft = build_email_draft(
                         from_email=self.from_email,
@@ -794,11 +886,9 @@ class MailQueue(OwnerFromUser, Document):
                         text_body=self.text_body,
                         html_body=self.html_body,
                         attachments=attachments,
+                        reaction=self.reaction,
                     )
-                    if self.id:
-                        draft_h = b.mail.email.set(create={draft_ref: draft}, destroy=[self.id])
-                    else:
-                        draft_h = b.mail.email.set(create={draft_ref: draft})
+                    draft_h = b.mail.email.set(create={draft_ref: draft})
 
                 submit_h = None
                 if not self.save_as_draft:
@@ -808,10 +898,8 @@ class MailQueue(OwnerFromUser, Document):
 
                     on_success = {}
                     if self.destroy_after_submit:
-                        # No Mailbox updates, just destroy the draft email after submission.
                         on_success["onSuccessDestroyEmail"] = [f"#{submit_ref}"]
                     else:
-                        # Move the draft to the Sent mailbox and update keywords after submission.
                         on_success["onSuccessUpdateEmail"] = {
                             f"#{submit_ref}": {
                                 f"mailboxIds/{draft_mailbox_id}": None,
@@ -852,10 +940,6 @@ class MailQueue(OwnerFromUser, Document):
             answered = True
             response_payload: dict[str, Any] = {}
 
-            # A call refused as a whole is a failure of that step like a refused object, and is
-            # retried the same way: left as it was, the row sat Drafted or Failed with no retry
-            # scheduled, and the mail was never sent. Not so a call that may have been applied
-            # all the same: sending that again could send the mail twice.
             maybe_applied = False
             draft_created = draft_error = None
             try:
@@ -895,7 +979,6 @@ class MailQueue(OwnerFromUser, Document):
                     {
                         "status": "Drafted",
                         "id": draft_created["id"],
-                        # Set by the server, and its to leave out.
                         "blob_id": draft_created.get("blobId"),
                         "size": draft_created.get("size"),
                         "drafted_at": now(),
@@ -915,11 +998,6 @@ class MailQueue(OwnerFromUser, Document):
 
             if submit_h is not None:
                 if submit_created:
-                    # For a scheduled send the server holds delivery (FUTURERELEASE); the row
-                    # is still Submitted — the EmailSubmission object is the source of truth
-                    # for the hold's state, and send_at merely logs it. Sent is sent: no retry
-                    # stays scheduled, be it an earlier attempt's or one the draft's answer
-                    # asked for above.
                     kwargs.update(
                         {
                             "submission_id": submit_created["id"],
@@ -931,28 +1009,34 @@ class MailQueue(OwnerFromUser, Document):
                         }
                     )
                 elif submit_error and not draft_error:
-                    # A refused draft takes its submission down with it; the draft's refusal
-                    # is the cause, and stays the row's status.
-                    retries = cint(self.retries) + 1
+                    if _is_rate_limit(submit_error):
+                        retries = cint(self.retries)
+                        next_retry_after = add_to_date(now(), minutes=RATE_LIMIT_MINUTES)
+                    else:
+                        retries = cint(self.retries) + 1
+                        next_retry_after = get_next_retry_after(retries)
                     kwargs.update(
                         {
                             "status": "Failed to Submit",
                             "retries": retries,
-                            "next_retry_after": get_next_retry_after(retries),
+                            "next_retry_after": next_retry_after,
                         }
                     )
 
             if maybe_applied and not submit_created:
-                # Failed, for a person to look at: no retry of its own, nor one left over from
-                # an earlier attempt. A submission the server confirms is sent, whatever became
-                # of the draft's answer.
                 kwargs.update({"status": "Failed", "retries": cint(self.retries), "next_retry_after": None})
+
+            if self.id and draft_created:
+                self._destroy_replaced_draft(client)
+
+            if submit_created and draft_created:
+                self._forget_cached(draft_created["id"])
+
+            if submit_created and (refused := self._get_refused_recipients(client, submit_created["id"])):
+                kwargs["refused_recipients"] = json.dumps(refused)
         except Exception as e:
             kwargs.update({"status": "Failed", "error_log": frappe.get_traceback(with_context=True)})
             if answered:
-                # The server answered and working through the answer failed here. What the
-                # answer says stands: a submission it confirms is sent. Short of that the row is
-                # left for a person, without a retry that could send the mail twice.
                 log_mail_error("Mail Queue: failed to process the answer", kwargs["error_log"])
                 kwargs.update({"retries": cint(self.retries), "next_retry_after": None})
                 if submit_created:
@@ -967,9 +1051,6 @@ class MailQueue(OwnerFromUser, Document):
                 else:
                     kwargs["_response"] = json.dumps({"error": {"type": _UNPROCESSED}})
             elif dispatched and not never_applied(e):
-                # The request went out and nothing says it was not applied - no answer came, or a
-                # gateway answered for the server. Like a call that may have been applied: no
-                # retry, since that could send the mail twice.
                 kwargs.update(
                     {
                         "_response": json.dumps({"error": {"type": _UNCONFIRMED}}),
@@ -978,10 +1059,14 @@ class MailQueue(OwnerFromUser, Document):
                     }
                 )
             else:
-                # Whatever an earlier attempt recorded is not this failure's answer.
                 retries = cint(self.retries) + 1
+                refused = isinstance(e, MailAccountRefusedError)
                 kwargs.update(
-                    {"_response": None, "retries": retries, "next_retry_after": get_next_retry_after(retries)}
+                    {
+                        "_response": json.dumps({"error": {"type": _ACCOUNT_REFUSED}}) if refused else None,
+                        "retries": retries,
+                        "next_retry_after": get_next_retry_after(retries),
+                    }
                 )
 
         if frappe.flags.read_only:
@@ -1009,7 +1094,7 @@ class MailQueue(OwnerFromUser, Document):
         self.db_set(kwargs, update_modified=update_modified, notify=notify, commit=commit)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_retry(names: JSONList[str]) -> None:
     """Retries the emails with the given names."""
 
@@ -1048,24 +1133,50 @@ def _refusal(answer: dict | None, creation_id: str) -> dict | None:
     return answer.get("error") or (answer.get("notCreated") or {}).get(creation_id)
 
 
+def _is_rate_limit(refusal: dict | None) -> bool:
+    """Whether a submission refusal is a sending-rate limit: JMAP's `rateLimit`, or the
+    "452 4.4.5 Rate limit exceeded" a Stalwart cluster answers at MAIL FROM as `forbiddenMailFrom`."""
+
+    if not refusal:
+        return False
+    if refusal.get("type") == "rateLimit":
+        return True
+    return (
+        refusal.get("type") == "forbiddenMailFrom"
+        and "rate limit" in (refusal.get("description") or "").lower()
+    )
+
+
 def get_next_retry_after(retries: int) -> str:
     """Returns the next retry after datetime."""
 
-    next_retry_after_minutes = retries * (retries + 1)  # 2, 6, 12, 20, 30 ...
+    next_retry_after_minutes = retries * (retries + 1)
     return add_to_date(now(), minutes=next_retry_after_minutes)
 
 
 def process_pending_emails(mails: list[str]) -> None:
-    """Process pending emails."""
+    """Process pending emails.
+
+    Once the server refuses a sender for its per-minute limit, the rest of that sender's mail in
+    this job is put back as Pending, due when the limit lifts, and other senders' mail goes on.
+    A rate-limited mail is not a failure toward the abort rule.
+    """
 
     failed_mails = []
+    rate_limited_accounts: set[str] = set()
     total_count = len(mails)
 
     for mail in mails:
         doc: MailQueue = frappe.get_doc("Mail Queue", mail)
+        if doc.account in rate_limited_accounts:
+            doc._db_set(status="Pending", next_retry_after=add_to_date(now(), minutes=RATE_LIMIT_MINUTES))
+            continue
+
         doc._process()
 
-        if doc.status in ["Failed", "Failed to Draft", "Failed to Submit"]:
+        if doc.is_rate_limited:
+            rate_limited_accounts.add(doc.account)
+        elif doc.status in ["Failed", "Failed to Draft", "Failed to Submit"]:
             failed_mails.append(mail)
 
             retries = len(failed_mails)
@@ -1101,10 +1212,12 @@ def enqueue_process_pending_emails(batch_size: int | None = None, max_batch_size
         frappe.qb.from_(MQ)
         .select(MQ.name)
         .where(
-            (MQ.status == "Pending")
+            (
+                (MQ.status == "Pending")
+                & (MQ.next_retry_after.isnull() | (MQ.next_retry_after <= now_datetime()))
+            )
             | (
-                (MQ.retries > 0)
-                & (MQ.retries < MQ.max_retries)
+                (MQ.retries < MQ.max_retries)
                 & (MQ.next_retry_after <= now_datetime())
                 & (MQ.status.isin(["Failed", "Failed to Draft", "Failed to Submit"]))
             )
@@ -1135,7 +1248,6 @@ def enqueue_process_pending_emails(batch_size: int | None = None, max_batch_size
                 mails=batch,
             )
 
-        # Recursively process next batch if the limit was reached.
         if len(mails) == max_batch_size:
             enqueue_process_pending_emails(batch_size, max_batch_size)
 

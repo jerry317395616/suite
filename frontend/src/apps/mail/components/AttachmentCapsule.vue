@@ -1,69 +1,160 @@
 <template>
-	<div
-		class="group/capsule hover:border-outline-gray-3 flex cursor-pointer items-center space-x-2 rounded-full border px-2 py-1.5"
-	>
-		<div class="text-ink-gray-4">
-			<Loader v-if="isDownloading" class="h-4 w-4 shrink-0 animate-spin" />
-			<template v-else>
-				<component
-					:is="getFileIcon(type)"
-					class="h-4 w-4 shrink-0"
-					:class="{ 'sm:group-hover/capsule:hidden': blobID }"
-				/>
-				<button
-					class="hidden"
-					:class="{ 'sm:group-hover/capsule:block': blobID }"
-					@click.stop.prevent="downloadAttachment"
-				>
-					<Download class="hover:text-ink-gray-8 h-4 w-4 shrink-0" />
-				</button>
-			</template>
-		</div>
-		<span class="truncate text-sm">{{ displayName }}</span>
-	</div>
+  <div
+    v-if="row"
+    class="hover:border-outline-gray-3 flex cursor-pointer items-center gap-3 rounded-6 border p-2"
+  >
+    <span
+      class="bg-surface-gray-2 flex size-9 shrink-0 items-center justify-center rounded-4"
+      aria-hidden="true"
+    >
+      <span
+        v-if="typeof fileIcon === 'string'"
+        :class="fileIcon"
+        class="size-5"
+        aria-hidden="true"
+      />
+      <component :is="fileIcon" v-else class="size-5" />
+    </span>
+    <span class="min-w-0 flex-1">
+      <Tooltip :text="fileName" :disabled="isMobile">
+        <span v-if="nameParts" class="text-ink-gray-8 flex min-w-0 text-base">
+          <span class="truncate">{{ nameParts.head }}</span>
+          <span class="shrink-0 whitespace-pre">{{ nameParts.tail }}</span>
+        </span>
+        <span v-else class="text-ink-gray-8 block truncate text-base">{{ fileName }}</span>
+      </Tooltip>
+      <span v-if="size" class="text-ink-gray-5 block text-sm">{{ formatBytes(size) }}</span>
+    </span>
+    <Button
+      v-if="blobID"
+      variant="ghost"
+      class="touch-target shrink-0"
+      :loading="isDownloading"
+      :aria-label="__('Download {0}', [fileName])"
+      @click.stop.prevent="downloadAttachment"
+    >
+      <template #icon>
+        <span class="lucide-download text-ink-gray-5 icon" aria-hidden="true" />
+      </template>
+    </Button>
+  </div>
+  <div
+    v-else
+    class="group/capsule hover:border-outline-gray-3 flex cursor-pointer items-center rounded-full border"
+    :class="compact ? 'h-7 gap-1.5 px-2.5' : 'space-x-1.5 px-2 py-1'"
+  >
+    <div class="text-ink-gray-4">
+      <span
+        v-if="isDownloading || progress !== undefined"
+        class="lucide-loader size-4 shrink-0 animate-spin"
+        aria-hidden="true"
+      />
+      <template v-else>
+        <span
+          v-if="typeof fileIcon === 'string'"
+          :class="[fileIcon, { 'sm:group-hover/capsule:hidden': blobID }]"
+          class="size-4 shrink-0"
+          aria-hidden="true"
+        />
+        <component
+          :is="fileIcon"
+          v-else
+          class="size-4 shrink-0"
+          :class="{ 'sm:group-hover/capsule:hidden': blobID }"
+        />
+        <button
+          class="hidden"
+          :class="{ 'sm:group-hover/capsule:block': blobID }"
+          :aria-label="__('Download {0}', [fileName])"
+          @click.stop.prevent="downloadAttachment"
+        >
+          <span class="lucide-download hover:text-ink-gray-8 size-4 shrink-0" aria-hidden="true" />
+        </button>
+      </template>
+    </div>
+    <span v-if="nameParts" class="flex min-w-0" :class="textSize">
+      <span class="truncate">{{ nameParts.head }}</span>
+      <span class="shrink-0 whitespace-pre">{{ nameParts.tail }}</span>
+    </span>
+    <span v-else class="truncate" :class="textSize">{{ fileName }}</span>
+    <span v-if="progress !== undefined" class="text-ink-gray-5 shrink-0 text-sm tabular-nums">
+      {{ Math.round(progress) }}%
+    </span>
+    <span v-else-if="size" class="text-ink-gray-5 shrink-0 text-sm">{{ formatBytes(size) }}</span>
+    <button
+      v-if="removable"
+      type="button"
+      class="text-ink-gray-5 hover:text-ink-gray-8 -mr-0.5 flex shrink-0 rounded-full p-0.5"
+      :aria-label="__('Remove {0}', [fileName])"
+      @click.stop.prevent="emit('remove')"
+    >
+      <span class="lucide-x size-3.5" aria-hidden="true" />
+    </button>
+  </div>
 </template>
 
 <script setup lang="ts">
+import { Button, Tooltip } from 'frappe-ui'
 import { computed, ref } from 'vue'
-import { Download, Loader } from 'lucide-vue-next'
 
 import { getAttachmentUrl } from '@/apps/mail/resources'
-import { downloadUrlAsFile, getFileIcon } from '@/apps/mail/utils'
+import { downloadUrlAsFile, formatBytes, getFileIcon } from '@/apps/mail/utils'
 import { useScreenSize } from '@/apps/mail/utils/composables'
 
-const { fileName, blobID, type, account } = defineProps<{
-	fileName: string
-	blobID?: string
-	type?: string
-	// The blob's owning account (merged lists / cross-account panes); active when unset.
-	account?: string
+const {
+  fileName,
+  blobID,
+  type,
+  account,
+  size,
+  progress,
+  removable = false,
+  truncateMiddle = false,
+  compact = false,
+  row = false,
+} = defineProps<{
+  fileName: string
+  blobID?: string
+  type?: string
+  account?: string
+  size?: number
+  progress?: number
+  removable?: boolean
+  truncateMiddle?: boolean
+  compact?: boolean
+  row?: boolean
 }>()
+
+const emit = defineEmits<{ remove: [] }>()
 
 const { isMobile } = useScreenSize()
 
-// On mobile long names truncate in the middle so the extension survives
-// ("quarterly-report…-final.pdf", not "quarterly-repo…"). Desktop keeps CSS
-// end-truncation, whose tooltip shows the full name on hover anyway.
-const MOBILE_NAME_MAX = 24
-const displayName = computed(() => {
-	if (!isMobile.value || fileName.length <= MOBILE_NAME_MAX) return fileName
-	const tail = fileName.slice(-10)
-	return `${fileName.slice(0, MOBILE_NAME_MAX - 11)}…${tail}`
+const fileIcon = computed(() => getFileIcon(type))
+
+const textSize = computed(() => (compact ? 'text-p-sm' : 'text-sm'))
+
+const TAIL_BEFORE_EXTENSION = 4
+const nameParts = computed(() => {
+  if (!isMobile.value && !truncateMiddle && !row) return null
+  const dot = fileName.lastIndexOf('.')
+  const extension = dot > 0 && fileName.length - dot <= 10 ? fileName.length - dot : 0
+  const tailLength = extension + TAIL_BEFORE_EXTENSION
+  if (fileName.length <= tailLength + 4) return null
+  return { head: fileName.slice(0, -tailLength), tail: fileName.slice(-tailLength) }
 })
 
 const isDownloading = ref(false)
 
 const downloadAttachment = async () => {
-	if (!blobID) return
+  if (!blobID) return
 
-	isDownloading.value = true
-	try {
-		const url = await getAttachmentUrl(blobID, type, account)
-		downloadUrlAsFile(url, fileName || 'attachment')
-	} catch {
-		// the resource's onError already raised a toast; just stop spinning
-	} finally {
-		isDownloading.value = false
-	}
+  isDownloading.value = true
+  try {
+    const url = await getAttachmentUrl(blobID, type, account)
+    downloadUrlAsFile(url, fileName || 'attachment')
+  } catch {
+  } finally {
+    isDownloading.value = false
+  }
 }
 </script>

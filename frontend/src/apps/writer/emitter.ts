@@ -1,4 +1,8 @@
 import mitt from 'mitt'
 
-const emitter = mitt()
+type WriterEvents = {
+  'print-file': undefined
+}
+
+const emitter = mitt<WriterEvents>()
 export default emitter

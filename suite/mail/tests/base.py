@@ -10,15 +10,13 @@ from urllib.parse import urljoin
 
 import frappe
 import requests
+from frappe.core.doctype.file.file import File
 from frappe.tests import IntegrationTestCase
 
 from suite.mail.jmap import SuiteJMAPClient
 from suite.mail.utils import get_config, is_jmap_server_configured
-from suite.suite_core.utils import is_suite_cloud_configured
+from suite.suite_core.utils import is_suite_cloud_configured, uses_suite_cloud_fake
 
-# Names embed a fresh per-run token: Stalwart state never rolls back with the test database, and
-# deleted accounts reuse ids on recreation (see stalwart/connection.py), so nothing created by a
-# test may ever collide with earlier runs against the same server. Cleanup stays best-effort.
 _RUN_ID = secrets.token_hex(3)
 _counter = itertools.count(1)
 
@@ -34,7 +32,7 @@ def unique_name(prefix: str = "user") -> str:
 def clear_mail_caches() -> None:
     """Drops every cache through which a test could see a stale Stalwart config or session."""
 
-    frappe.local.request_cache.clear()  # get_config, get_client, get_jmap_client
+    frappe.local.request_cache.clear()
     frappe.cache.delete_value("jmap:sessions")
 
     from suite.mail import directory
@@ -52,7 +50,6 @@ def _stalwart_available() -> bool:
 
     global _stalwart_probe
     if _stalwart_probe is None:
-        # Accounts are made through Suite Cloud and used over JMAP: these tests need both.
         if not (is_suite_cloud_configured() and is_jmap_server_configured()):
             _stalwart_probe = False
         else:
@@ -83,8 +80,6 @@ class StalwartIntegrationTestCase(IntegrationTestCase):
         clear_mail_caches()
 
         cls._stalwart_cleanups = []
-        # Registered after super(), so this runs before the class-level DB rollback and the
-        # created Frappe documents are still around while Stalwart objects are torn down.
         cls.addClassCleanup(cls._run_stalwart_cleanups)
 
         cls.domain = cls.create_domain()
@@ -98,7 +93,13 @@ class StalwartIntegrationTestCase(IntegrationTestCase):
                 pass
         clear_mail_caches()
 
-    # --- assertions/helpers -------------------------------------------------
+    @staticmethod
+    def require_mailroom() -> None:
+        """Skips what only Mailroom does on the mail server: the local stand-in keeps aliases,
+        groups, mailing lists and whether an address receives to itself."""
+
+        if uses_suite_cloud_fake():
+            raise unittest.SkipTest("Needs a real Mailroom.")
 
     @staticmethod
     def wait_until(condition, timeout: float = 30, interval: float = 0.5, message: str | None = None):
@@ -116,9 +117,12 @@ class StalwartIntegrationTestCase(IntegrationTestCase):
     @classmethod
     @contextmanager
     def mail_settings(cls, **overrides):
-        """Temporarily changes Mail Settings, keeping get_config's request cache honest."""
+        """Temporarily changes Mail Settings, keeping get_config's request cache honest.
 
-        with cls.change_settings("Mail Settings", **overrides):
+        Committed, so another process that refills the shared document cache reads the change.
+        """
+
+        with cls.change_settings("Mail Settings", commit=True, **overrides):
             frappe.local.request_cache.clear()
             try:
                 yield
@@ -193,6 +197,26 @@ class StalwartIntegrationTestCase(IntegrationTestCase):
                 doc.save(ignore_permissions=True)
 
     @classmethod
+    def conversation_messages(cls, member: frappe._dict, row: dict, account: str | None = None) -> list[dict]:
+        """The messages of a list row's conversation, oldest first, read in full as the conversation
+        view reads them: a row carries none of its messages."""
+
+        from suite.mail import conversations
+        from suite.mail.api.mail import serialize_mail
+        from suite.mail.doctype.mail_message.mail_message import get_messages
+
+        with cls.set_user(member.email):
+            account = account or cls.personal_account(member)
+            ids = [m["id"] for m in conversations.read_threads(account, [row["thread_id"]])]
+            return [serialize_mail(m) for m in get_messages(account, ids)]
+
+    @classmethod
+    def row_message(cls, member: frappe._dict, row: dict, account: str | None = None) -> dict:
+        """The message a list row stands for, read in full."""
+
+        return next(m for m in cls.conversation_messages(member, row, account) if m["id"] == row["id"])
+
+    @classmethod
     def get_inbox_threads(cls, member: frappe._dict) -> list[dict]:
         """Returns the member's inbox threads, acting as the member."""
 
@@ -203,7 +227,7 @@ class StalwartIntegrationTestCase(IntegrationTestCase):
         with cls.set_user(member.email):
             account = get_user_personal_jmap_account(member.email, raise_exception=True)
             inbox = get_mailbox_id_by_role(account, "inbox", raise_exception=True)
-            threads, _mailbox = get_threads(account, inbox, limit=20)
+            threads = get_threads(account, inbox, limit=20)["rows"]
             return threads
 
     @classmethod
@@ -234,17 +258,25 @@ class StalwartIntegrationTestCase(IntegrationTestCase):
                 **kwargs,
             )
 
-    # --- factories ----------------------------------------------------------
+    @classmethod
+    def create_file(cls, owner: frappe._dict, file_name: str, content: str | bytes) -> File:
+        """Saves a private file as ``owner``, the only user who may then attach it."""
+
+        with cls.set_user(owner.email):
+            return frappe.get_doc(
+                {"doctype": "File", "file_name": file_name, "content": content, "is_private": 1}
+            ).insert(ignore_permissions=True)
 
     @classmethod
     def create_domain(cls, name: str | None = None) -> str:
         """Creates a domain on Stalwart and returns its name."""
 
-        from suite.mail.api.admin import add_domain
+        from suite.mail.api.admin import add_domain, verify_domain
 
         name = name or f"{unique_name('dom')}.example.test"
         with cls.set_user("Administrator"):
             domain_id = add_domain(name, description="Integration test domain")
+            verify_domain(domain_id)
 
         def cleanup(domain_id=domain_id):
             from suite.mail.api.admin import delete_domain
@@ -270,9 +302,11 @@ class StalwartIntegrationTestCase(IntegrationTestCase):
         """Provisions a member end-to-end through the admin API and returns its details.
 
         With ``send_invite`` the account is completed the way an invited user would - via the
-        request key as Guest - otherwise it is force-created like the dashboard's non-invite path.
+        request key as Guest - otherwise it is force-created like the dashboard's non-invite path,
+        and its user replaces the temporary password with ``password``.
         """
 
+        from suite.mail.account_lifecycle import complete_password_change
         from suite.mail.api.account import create_account as complete_signup
         from suite.mail.api.admin import add_member
 
@@ -301,6 +335,8 @@ class StalwartIntegrationTestCase(IntegrationTestCase):
         if send_invite:
             with cls.set_user("Guest"):
                 complete_signup(request.request_key, first_name, last_name, password)
+        else:
+            complete_password_change(request.suite_user)
 
         return frappe._dict(
             user=email,

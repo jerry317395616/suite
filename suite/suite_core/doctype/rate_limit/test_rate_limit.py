@@ -9,18 +9,12 @@ from werkzeug.wrappers import Request
 from suite.suite_core.doctype.rate_limit.rate_limit import create_rate_limit
 from suite.utils.rate_limiter import dynamic_rate_limit
 
-# On IntegrationTestCase, the doctype test records and all
-# link-field test record dependencies are recursively loaded
-# Use these module variables to add/remove to/from that list
-EXTRA_TEST_RECORD_DEPENDENCIES = []  # eg. ["User"]
-IGNORE_TEST_RECORD_DEPENDENCIES = []  # eg. ["User"]
+EXTRA_TEST_RECORD_DEPENDENCIES = []
+IGNORE_TEST_RECORD_DEPENDENCIES = []
 
 PROBE_IP = "203.0.113.7"
 
 
-# Two rate-limited endpoints where one calls the other, standing in for the real pairs that do
-# (api.edit_calendar_event -> calendar_event.update_calendar_event). Module-level so their declared
-# path is importable, which is what a Rate Limit row has to reference.
 @dynamic_rate_limit()
 def probe_inner() -> str:
     return "inner"
@@ -41,7 +35,22 @@ class UnitTestRateLimit(UnitTestCase):
     Use this class for testing individual functions and methods.
     """
 
-    pass
+    def test_ip_matching_uses_exact_ip_or_cidr_not_prefix(self):
+        from suite.utils.rate_limiter import _ip_matches
+
+        self.assertTrue(_ip_matches("10.0.0.1", ["10.0.0.1"]))
+        self.assertFalse(_ip_matches("10.0.0.10", ["10.0.0.1"]))
+        self.assertFalse(_ip_matches("10.0.0.100", ["10.0.0.1"]))
+        self.assertTrue(_ip_matches("10.0.0.100", ["10.0.0.0/24"]))
+        self.assertFalse(_ip_matches("10.0.1.1", ["10.0.0.0/24"]))
+        self.assertTrue(_ip_matches("2001:0db8::1", ["2001:db8::1"]))
+        self.assertFalse(_ip_matches("2001:db8::10", ["2001:db8::1"]))
+        self.assertTrue(_ip_matches("::ffff:10.0.0.1", ["10.0.0.1"]))
+        self.assertTrue(_ip_matches("::ffff:10.0.0.5", ["10.0.0.0/24"]))
+        self.assertFalse(_ip_matches("::ffff:10.0.0.10", ["10.0.0.1"]))
+        self.assertTrue(_ip_matches("10.0.0.5", ["10.0.0."]))
+        self.assertFalse(_ip_matches("10.0.1.5", ["10.0.0."]))
+        self.assertFalse(_ip_matches("10.0.0.1", ["not-an-ip", "2001:db8::/32"]))
 
 
 class IntegrationTestRateLimit(IntegrationTestCase):
@@ -52,16 +61,12 @@ class IntegrationTestRateLimit(IntegrationTestCase):
 
     def setUp(self) -> None:
         for path in (OUTER_PATH, INNER_PATH):
-            # Every row for a path applies, so clear first: a leftover from an earlier test would
-            # stack a second identical limit and charge the counter twice per call.
             frappe.db.delete("Rate Limit", {"method_path": path})
-            # ignore_in_developer_mode is off: a developer bench must still exercise the counters.
             create_rate_limit(method_path=path, limit=1000, seconds=60, ignore_in_developer_mode=False)
             frappe.cache.hdel("rate_limits", path)
         self._reset_counters()
 
     def tearDown(self) -> None:
-        # The rows go with the test transaction; the redis counters and cache do not.
         self._reset_counters()
         for path in (OUTER_PATH, INNER_PATH):
             frappe.cache.hdel("rate_limits", path)
@@ -69,7 +74,6 @@ class IntegrationTestRateLimit(IntegrationTestCase):
     def test_nested_endpoints_charge_their_own_bucket(self):
         """An endpoint delegating to another spends one hit from each, not two from its own."""
 
-        # frappe's v1 dispatcher publishes the called path in form_dict.cmd.
         self._dispatch(OUTER_PATH)
 
         self.assertEqual(self._counter(OUTER_PATH), 1)
@@ -96,14 +100,66 @@ class IntegrationTestRateLimit(IntegrationTestCase):
         self.assertEqual(self._counter(OUTER_PATH), 1)
         self.assertEqual(self._counter(INNER_PATH), 1)
 
-    def _dispatch(self, cmd: str | None) -> None:
+    def test_allowed_and_blocked_ips_do_not_match_prefix_siblings(self):
+        frappe.db.set_value("Rate Limit", {"method_path": OUTER_PATH}, "allowed_ips", "203.0.113.7")
+        frappe.db.set_value("Rate Limit", {"method_path": OUTER_PATH}, "blocked_ips", "203.0.113.8")
+        frappe.cache.hdel("rate_limits", OUTER_PATH)
+
+        sibling_allowed = "203.0.113.70"
+        sibling_blocked = "203.0.113.80"
+        for ip in (sibling_allowed, sibling_blocked):
+            self.addCleanup(
+                frappe.cache.delete,
+                frappe.cache.make_key(f"rl:{OUTER_PATH}:{ip}") + b":60",
+            )
+
+        self._dispatch(OUTER_PATH, ip=sibling_allowed)
+        self.assertEqual(self._counter(OUTER_PATH, ip=sibling_allowed), 1)
+
+        self._dispatch(OUTER_PATH, ip=sibling_blocked)
+        self.assertEqual(self._counter(OUTER_PATH, ip=sibling_blocked), 1)
+
+        self._dispatch(OUTER_PATH, ip="203.0.113.7")
+        self.assertEqual(self._counter(OUTER_PATH, ip="203.0.113.7"), 0)
+
+        self._dispatch(OUTER_PATH, ip="::ffff:203.0.113.7")
+        self.assertEqual(self._counter(OUTER_PATH, ip="::ffff:203.0.113.7"), 0)
+
+        with self.assertRaises(frappe.RateLimitExceededError):
+            self._dispatch(OUTER_PATH, ip="203.0.113.8")
+
+        with self.assertRaises(frappe.RateLimitExceededError):
+            self._dispatch(OUTER_PATH, ip="::ffff:203.0.113.8")
+
+        doc = frappe.get_doc("Rate Limit", {"method_path": OUTER_PATH})
+        doc.allowed_ips = "203.0.114.0/24"
+        doc.blocked_ips = "203.0.115.0/24"
+        doc.save()
+
+        self._dispatch(OUTER_PATH, ip="203.0.114.99")
+        self.assertEqual(self._counter(OUTER_PATH, ip="203.0.114.99"), 0)
+
+        with self.assertRaises(frappe.RateLimitExceededError):
+            self._dispatch(OUTER_PATH, ip="203.0.115.42")
+
+        doc.blocked_ips = "not-an-ip"
+        with self.assertRaisesRegex(frappe.ValidationError, "valid IP address or CIDR"):
+            doc.save()
+
+        doc.reload()
+        doc.allowed_ips = "203.0.114.1"
+        doc.blocked_ips = "203.0.114.1/32"
+        with self.assertRaisesRegex(frappe.ValidationError, "both allowed and blocked"):
+            doc.save()
+
+    def _dispatch(self, cmd: str | None, ip: str = PROBE_IP) -> None:
         """Calls probe_outer as a request dispatched under `cmd`."""
 
         builder = EnvironBuilder(path=f"/api/method/{cmd}", method="POST")
         previous_request = getattr(frappe.local, "request", None)
         previous_cmd = frappe.form_dict.cmd
         frappe.local.request = Request(builder.get_environ())
-        frappe.local.request_ip = PROBE_IP
+        frappe.local.request_ip = ip
         frappe.form_dict.cmd = cmd
         try:
             probe_outer()
@@ -114,13 +170,29 @@ class IntegrationTestRateLimit(IntegrationTestCase):
             else:
                 frappe.local.request = previous_request
 
-    @staticmethod
-    def _counter_key(path: str, seconds: int = 60) -> bytes:
-        # Mirrors the key frappe.rate_limiter.rate_limit builds for an IP-based limit.
-        return frappe.cache.make_key(f"rl:{path}:{PROBE_IP}") + f":{seconds}".encode()
+    def test_creating_existing_limits_again_adds_no_rows_and_keeps_a_tuned_limit(self):
+        self.create_limits()
+        frappe.db.set_value("Rate Limit", {"method_path": OUTER_PATH, "value": "Low"}, "limit", 25)
 
-    def _counter(self, path: str) -> int:
-        value = frappe.cache.get(self._counter_key(path))
+        self.create_limits()
+
+        limits = frappe.get_all(
+            "Rate Limit", filters={"method_path": OUTER_PATH, "seconds": 3600}, pluck="limit"
+        )
+        self.assertEqual(sorted(limits), [10, 10, 25])
+
+    @staticmethod
+    def create_limits() -> None:
+        create_rate_limit(method_path=OUTER_PATH, limit=10, seconds=3600)
+        for value in ("Low", "Normal"):
+            create_rate_limit(method_path=OUTER_PATH, key="priority", value=value, limit=10, seconds=3600)
+
+    @staticmethod
+    def _counter_key(path: str, seconds: int = 60, ip: str = PROBE_IP) -> bytes:
+        return frappe.cache.make_key(f"rl:{path}:{ip}") + f":{seconds}".encode()
+
+    def _counter(self, path: str, ip: str = PROBE_IP) -> int:
+        value = frappe.cache.get(self._counter_key(path, ip=ip))
         return int(value) if value else 0
 
     def _reset_counters(self) -> None:

@@ -11,19 +11,19 @@ from jmap import MethodError
 from suite.mail.doctype.user_account.user_account import get_user_for_jmap_account
 from suite.mail.jmap import (
     SuiteJMAPClient,
+    account_view,
     chunked_get,
     chunked_set,
     format_method_error,
     format_set_error,
     get_account_client,
+    get_jmap_client,
+    get_participant_identities,
 )
 from suite.mail.utils.dt import normalize_utc_z
 from suite.utils import parse_filters
 from suite.utils.validation import JSONList
 
-# ``CalendarEventNotification/get`` must always name the properties it wants: Stalwart returns a
-# reduced default property set when a ``get`` omits ``properties``, which silently drops
-# ``event``/``eventPatch`` from every notification.
 EVENT_NOTIFICATION_PROPERTIES = [
     "id",
     "created",
@@ -99,8 +99,6 @@ class EventNotification(Document):
         limit = cint(kwargs.get("start")) + page_length
         notifications, total = fetch_event_notifications(account, filter, limit=limit)
         if total is not None:
-            # A query the server refuses says nothing of how many notifications there are, so the
-            # cached total is left as the last listing set it.
             frappe.cache.set_value(_get_total_cache_key(account), total, expires_in_sec=600)
 
         if not notifications:
@@ -130,7 +128,7 @@ def _get_total_cache_key(account: str) -> str:
     return f"{account}:event_notifications:total"
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_delete(names: JSONList[str]) -> None:
     """Deletes multiple event notifications given their names."""
 
@@ -177,7 +175,6 @@ def get_event_notifications(account: str, ids: list[str]) -> list[dict]:
     try:
         fetched = fetch_notifications(client, ids)
     except MethodError:
-        # A read the server refuses finds nothing, rather than failing the page that asked.
         fetched = []
 
     notifications = {}
@@ -188,7 +185,7 @@ def get_event_notifications(account: str, ids: list[str]) -> list[dict]:
     return [notifications[id] for id in ids if id in notifications]
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def delete_event_notifications(account: str, ids: list[str]) -> None:
     """Deletes event notifications for the specified account and ID(s)."""
 
@@ -225,7 +222,6 @@ def fetch_notifications(
             h = b.calendars.calendar_event_notification.get(properties=properties)
         notifications = h.result.items
     elif not ids:
-        # A query that matched nothing asks for nothing: `ids: []` is not "every notification".
         notifications = []
     else:
         notifications = chunked_get(
@@ -254,9 +250,6 @@ def _query_notifications(
     while len(ids) < limit:
         current_batch_size = min(batch_size, limit - len(ids))
 
-        # An explicit ``filter=None`` serializes as ``"filter": null``, which Stalwart
-        # rejects with ``notRequest`` — omit the argument instead (UNSET), like the old
-        # transport did for every None argument.
         filter_kwargs = {"filter": filter} if filter is not None else {}
         with client.batch() as b:
             h = b.calendars.calendar_event_notification.query(
@@ -267,8 +260,6 @@ def _query_notifications(
                 **filter_kwargs,
             )
         if h.error:
-            # A refused page ends the listing with what the pages before it found, as an
-            # empty one would.
             break
         response = h.result
 
@@ -320,3 +311,65 @@ def has_permission(doc: Document, ptype: str, user: str | None = None) -> bool:
         return False
 
     return bool(get_user_for_jmap_account(doc.account, raise_exception=False))
+
+
+class NotificationReader:
+    """One user's view of the event notifications of one account they hold."""
+
+    def __init__(self, user: str, account: str) -> None:
+        self.user = user
+        self.account = account
+        self.client = account_view(get_jmap_client(user), account)
+
+    def new(self) -> list[dict]:
+        """Answer the notifications the server created since this user's last call, oldest first.
+
+        The first call only records where the account stands: what came before is not news. A
+        state the server can no longer calculate changes from starts over the same way. Two calls
+        at once may answer the same notification; the caller keeps each one once.
+        """
+
+        key = f"calendar_event_notifications_state|{self.user}|{self.account}"
+        since = frappe.cache.get_value(key)
+        created: list[str] = []
+        state = None
+        while since:
+            with self.client.batch() as b:
+                h = b.calendars.calendar_event_notification.changes(
+                    since_state=since, max_changes=self.client.capabilities.limits.max_objects_in_get
+                )
+            try:
+                result = h.result
+            except MethodError as e:
+                if e.type != "cannotCalculateChanges":
+                    raise
+                created, state = [], None
+                break
+            created.extend(result.created)
+            state = result.new_state
+            since = state if result.has_more_changes else None
+
+        frappe.cache.set_value(key, state or self._state())
+        notifications = fetch_notifications(self.client, created)
+        return sorted(notifications, key=lambda notification: notification["created"])
+
+    def earlier(self, notification: dict, limit: int = 20) -> list[dict]:
+        """Answer the notifications about the same event from before `notification`, newest first."""
+
+        sort = [{"property": "created", "isAscending": False}]
+        filter = {"calendarEventIds": [notification["calendarEventId"]]}
+        ids = _query_notifications(self.client, filter, 0, limit, sort)["ids"]
+        if notification["id"] in ids:
+            ids = ids[ids.index(notification["id"]) + 1 :]
+        found = fetch_notifications(self.client, ids)
+        return [n for n in found if n["created"] <= notification["created"] and n["id"] != notification["id"]]
+
+    def addresses(self) -> set[str]:
+        """Answer the addresses the account takes part in events as."""
+
+        return {identity["email"] for identity in get_participant_identities(self.account)}
+
+    def _state(self) -> str:
+        with self.client.batch() as b:
+            h = b.calendars.calendar_event_notification.get(ids=[], properties=["id"])
+        return h.result.state

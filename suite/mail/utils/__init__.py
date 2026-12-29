@@ -10,37 +10,32 @@ from frappe.utils.caching import request_cache
 from suite.utils import log_error
 
 CONFIG_KEYS = [
-    # Mail server: the JMAP URL end users connect to
     "server_url",
     "verify_ssl",
-    # SpamAssassin
     "spamd_host",
     "spamd_port",
     "spamd_scanning_mode",
     "spamd_hybrid_scanning_threshold",
-    # Defaults
+    "enable_email_classification",
     "enable_gravatar",
     "default_gravatar",
     "expand_mailing_list_participants",
-    # Logging (shared by every mail log)
     "log_level",
     "log_file_count",
     "log_max_file_size_mb",
-    # Limits
     "exchange_max_export",
-    "exchange_max_import",
     "exchange_export_batch_size",
     "max_email_sync",
     "max_mailing_list_participants",
     "max_message_payload_size_mb",
     "max_push_notifications",
+    "provider_import_read_threads",
+    "provider_import_write_threads",
     "process_pending_emails_batch_size",
     "process_pending_emails_max_batch_size",
-    # Timeouts
     "scan_message_timeout",
     "process_pending_emails_timeout",
     "exchange_export_timeout",
-    "exchange_import_timeout",
 ]
 
 
@@ -48,6 +43,7 @@ CONFIG_KEYS = [
 def get_config(key: str | tuple[str, ...] | None = None) -> dict[str, Any] | tuple | Any:
     """Fetches configuration values, prioritizing Mail Settings over global config.
 
+    The JMAP URL is Mail Settings' alone: the site config does not name the mail server.
     Cached per request: the returned dict is shared, so callers must treat it as read-only.
     """
 
@@ -57,6 +53,7 @@ def get_config(key: str | tuple[str, ...] | None = None) -> dict[str, Any] | tup
     config = {}
     for field in CONFIG_KEYS:
         config[field] = settings.get(field) or mail_conf.get(field)
+    config["server_url"] = settings.server_url
 
     if key:
         if isinstance(key, str):
@@ -72,7 +69,7 @@ def get_config(key: str | tuple[str, ...] | None = None) -> dict[str, Any] | tup
 
 
 def is_jmap_server_configured(raise_exception: bool = False) -> bool:
-    """Whether the site knows its JMAP server, in Mail Settings or the site config.
+    """Whether Mail Settings names the site's JMAP server.
 
     That is all Mail and Calendar need: users read, send and schedule straight against the
     server. Suite Cloud is only behind the Admin Dashboard and the creation of accounts.
@@ -91,18 +88,6 @@ def log_mail_error(title: str | None = None, message: str | None = None, **kwarg
     """Logs an error, prefixing the title with "[Mail]" so mail errors can be filtered out."""
 
     log_error("Mail", title=title, message=message, **kwargs)
-
-
-def get_mbox_files(base_dir: str) -> list[str]:
-    """Recursively find and return all .mbox files under the given directory."""
-
-    mbox_files = [
-        os.path.join(root, filename)
-        for root, _, files in os.walk(base_dir)
-        for filename in files
-        if filename.endswith(".mbox")
-    ]
-    return mbox_files
 
 
 def flatten_dict(d, parent_key="", sep=".") -> dict:
@@ -133,14 +118,6 @@ def get_messages_directory() -> str:
     return directory
 
 
-def get_mail_import_directory() -> str:
-    """Returns the path to the mail import directory for the current site."""
-
-    directory = os.path.join(get_bench_path(), "sites", frappe.local.site, "mail-exchange", "import")
-    os.makedirs(directory, exist_ok=True)
-    return directory
-
-
 def get_mail_export_directory() -> str:
     """Returns the path to the mail export directory for the current site."""
 
@@ -149,26 +126,10 @@ def get_mail_export_directory() -> str:
     return directory
 
 
-def get_calendar_import_directory() -> str:
-    """Returns the path to the calendar import directory for the current site."""
-
-    directory = os.path.join(get_bench_path(), "sites", frappe.local.site, "calendar-exchange", "import")
-    os.makedirs(directory, exist_ok=True)
-    return directory
-
-
 def get_calendar_export_directory() -> str:
     """Returns the path to the calendar export directory for the current site."""
 
     directory = os.path.join(get_bench_path(), "sites", frappe.local.site, "calendar-exchange", "export")
-    os.makedirs(directory, exist_ok=True)
-    return directory
-
-
-def get_contacts_import_directory() -> str:
-    """Returns the path to the contacts import directory for the current site."""
-
-    directory = os.path.join(get_bench_path(), "sites", frappe.local.site, "contacts-exchange", "import")
     os.makedirs(directory, exist_ok=True)
     return directory
 

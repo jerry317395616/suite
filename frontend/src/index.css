@@ -1,7 +1,3 @@
-/* frappe-ui/style.css already provides @tailwind base/components/utilities + Inter.
-   Suite design tokens (bg-surface-*, text-ink-*, border-outline-*) are frappe-ui
-   CSS-layer classes in the beta line — use them in markup (see SuiteLayout.vue),
-   NOT via @apply (they are not registered Tailwind color utilities). */
 @import 'frappe-ui/style.css';
 
 html,
@@ -10,13 +6,11 @@ body,
   height: 100%;
 }
 
-/* setupTheme adds this for one frame so a theme switch doesn't animate. */
 html.theme-switching,
 html.theme-switching * {
   transition: none !important;
 }
 
-/* Lets the UA theme scrollbars, form controls and canvas backgrounds. */
 :root[data-theme='light'] {
   color-scheme: light;
 }
@@ -31,4 +25,202 @@ html.theme-switching * {
 
 body {
   margin: 0;
+  background-color: var(--surface-base);
+}
+
+@layer base {
+  :where(:root:not([data-cursor='pointer'])) :where(a[href]),
+  :where(:root:not([data-cursor='pointer'])) button,
+  :where(:root:not([data-cursor='pointer'])) [role='button'] {
+    cursor: default;
+  }
+}
+
+:where(:root:not([data-cursor='pointer'])) .cursor-pointer {
+  cursor: default;
+}
+
+:where(:root:not([data-cursor='pointer']))
+  :is(a[href^='http:'], a[href^='https:'], a[href^='//'], a[href^='mailto:'], a[href^='tel:']) {
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .touch-target:where(:not(.absolute, .fixed, .sticky)) {
+    position: relative;
+  }
+  .touch-target::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    transform: translate(-50%, -50%);
+  }
+}
+
+@media (pointer: coarse) {
+  .touch-target-row > :is(a, button) {
+    position: relative;
+  }
+  .touch-target-row > :is(a, button)::after {
+    content: '';
+    position: absolute;
+    inset-inline: 0;
+    top: 50%;
+    z-index: -1;
+    height: max(100%, 44px);
+    transform: translateY(-50%);
+  }
+}
+
+[data-slot='bubble'] {
+  white-space: pre-line;
+}
+
+[data-sonner-toast] > [data-icon],
+[data-sonner-toast] > [data-content] {
+  @apply text-p-base;
+  align-self: flex-start;
+  margin-block: calc((theme(spacing.7) - 1lh) / 2);
+}
+
+[data-sonner-toast] > [data-icon] {
+  display: flex;
+  align-items: center;
+  height: 1lh;
+}
+
+:root[data-theme='dark'] [role='switch'][data-state='unchecked'] > span {
+  background-color: var(--ink-gray-7);
+}
+
+.min-w-0.flex-1 > label[for].text-base-medium.block {
+  width: fit-content;
+}
+
+:root {
+  --page-slide-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+html[data-page-slide]::view-transition-old(root),
+html[data-page-slide]::view-transition-new(root) {
+  mix-blend-mode: normal;
+  animation-duration: 300ms;
+  animation-timing-function: var(--page-slide-ease);
+  animation-fill-mode: both;
+}
+html[data-page-slide='forward']::view-transition-old(root) {
+  animation-name: page-slide-give-way;
+}
+html[data-page-slide='forward']::view-transition-new(root) {
+  animation-name: page-slide-in;
+}
+html[data-page-slide='back']::view-transition-old(root) {
+  z-index: 1;
+  animation-name: page-slide-out;
+}
+html[data-page-slide='back']::view-transition-new(root) {
+  animation-name: page-slide-come-back;
+}
+[data-phone-tab-bar] {
+  view-transition-name: var(--phone-bar-transition, none);
+}
+html[data-page-slide='up'] [data-phone-tab-bar],
+html[data-page-slide='down'] [data-phone-tab-bar] {
+  view-transition-name: none;
+}
+html[data-page-slide='up']::view-transition-old(root),
+html[data-page-slide='down']::view-transition-new(root) {
+  animation-name: none;
+}
+html[data-page-slide='up']::view-transition-new(root) {
+  animation-name: page-slide-rise;
+}
+html[data-page-slide='down']::view-transition-old(root) {
+  z-index: 1;
+  animation-name: page-slide-drop;
+}
+html[data-page-slide^='sheet-'] .sheet-screen {
+  view-transition-name: sheet-screen;
+}
+html[data-page-slide^='sheet-']::view-transition-old(root),
+html[data-page-slide^='sheet-']::view-transition-new(root) {
+  animation: none;
+}
+html[data-page-slide^='sheet-']::view-transition-group(sheet-screen) {
+  overflow: clip;
+  animation: none;
+}
+html[data-page-slide^='sheet-']::view-transition-old(sheet-screen),
+html[data-page-slide^='sheet-']::view-transition-new(sheet-screen) {
+  mix-blend-mode: normal;
+  animation-duration: 300ms;
+  animation-timing-function: var(--page-slide-ease);
+  animation-fill-mode: both;
+}
+html[data-page-slide='sheet-forward']::view-transition-old(sheet-screen) {
+  animation-name: page-slide-give-way;
+}
+html[data-page-slide='sheet-forward']::view-transition-new(sheet-screen) {
+  animation-name: page-slide-in;
+}
+html[data-page-slide='sheet-back']::view-transition-old(sheet-screen) {
+  z-index: 1;
+  animation-name: page-slide-out;
+}
+html[data-page-slide='sheet-back']::view-transition-new(sheet-screen) {
+  animation-name: page-slide-come-back;
+}
+@keyframes page-slide-in {
+  from {
+    transform: translateX(100%);
+  }
+}
+@keyframes page-slide-rise {
+  from {
+    transform: translateY(100%);
+  }
+}
+@keyframes page-slide-drop {
+  to {
+    transform: translateY(100%);
+  }
+}
+@keyframes page-slide-out {
+  to {
+    transform: translateX(100%);
+  }
+}
+@keyframes page-slide-give-way {
+  to {
+    transform: translateX(-25%);
+  }
+}
+@keyframes page-slide-come-back {
+  from {
+    transform: translateX(-25%);
+  }
+}
+
+.bottom-sheet-content > :first-child > h2 {
+  @apply text-lg-medium;
+}
+
+.bottom-sheet-content:has(> div > .sheet-screen) {
+  bottom: var(--sheet-screen-bottom, 0px);
+  height: calc(var(--sheet-screen-height, 100dvh) - env(safe-area-inset-top) - 0.75rem);
+  max-height: none;
+}
+.bottom-sheet-content > div:has(> .sheet-screen) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+html.phone-bar [data-sonner-toaster][data-y-position='bottom'] {
+  bottom: calc(var(--phone-bar) + 0.75rem) !important;
+}
+[data-sonner-toaster][data-y-position='bottom'] {
+  transition: bottom 200ms ease-out;
 }

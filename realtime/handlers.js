@@ -1,7 +1,18 @@
+const send_reply = require("./acknowledge");
+
+const REVOCATION_DELIVERED_MS = 1000;
+
 const suite_handlers = (socket) => {
-	// guest specific rooms
+	socket.onAnyOutgoing((event) => {
+		if (event !== "suite_session_ended") return;
+		setTimeout(() => socket.conn.close(), REVOCATION_DELIVERED_MS);
+	});
+
 	socket.on("guest_subscribe", async (payload, untrustedAcknowledge) => {
-		const acknowledge = safe_acknowledge(untrustedAcknowledge);
+		function acknowledge(reply) {
+			send_reply(untrustedAcknowledge, reply);
+		}
+
 		try {
 			const validation = await validate_guest(socket, payload);
 			if (!validation.ok) {
@@ -16,13 +27,17 @@ const suite_handlers = (socket) => {
 				return;
 			}
 			acknowledge(currentValidation);
-		} catch {
+		} catch (error) {
+			console.error("[suite realtime] guest subscribe failed", error);
 			acknowledge({ ok: false, error: "validation_failed" });
 		}
 	});
 
 	socket.on("guest_unsubscribe", async (payload, untrustedAcknowledge) => {
-		const acknowledge = safe_acknowledge(untrustedAcknowledge);
+		function acknowledge(reply) {
+			send_reply(untrustedAcknowledge, reply);
+		}
+
 		try {
 			const validation = await validate_guest(socket, payload);
 			if (!validation.ok && !validation.status) {
@@ -34,10 +49,17 @@ const suite_handlers = (socket) => {
 				ok: true,
 				...(validation.status && { status: validation.status }),
 			});
-		} catch {
+		} catch (error) {
+			console.error("[suite realtime] guest unsubscribe failed", error);
 			acknowledge({ ok: false, error: "validation_failed" });
 		}
 	});
+
+	try {
+		require("./collab")(socket);
+	} catch (error) {
+		console.error("collab handlers failed", error);
+	}
 };
 
 const GUEST_STATUSES = new Set([
@@ -47,13 +69,6 @@ const GUEST_STATUSES = new Set([
 	"rejected",
 	"banned",
 ]);
-
-const safe_acknowledge = (acknowledge) => (value) => {
-	if (typeof acknowledge !== "function") return;
-	try {
-		Promise.resolve(acknowledge(value)).catch(() => {});
-	} catch {}
-};
 
 const validate_guest = async (socket, payload) => {
 	if (
@@ -71,7 +86,11 @@ const validate_guest = async (socket, payload) => {
 	}
 
 	try {
-		const body = new URLSearchParams(payload);
+		const body = new URLSearchParams({
+			guest_id: payload.guest_id,
+			meeting_id: payload.meeting_id,
+			guest_session_token: payload.guest_session_token,
+		});
 		const response = await socket.frappe_request(
 			"/api/v2/method/suite.meet.api.meeting.validate_guest_session",
 			{},
@@ -84,7 +103,8 @@ const validate_guest = async (socket, payload) => {
 		return bodyData?.data?.valid === true
 			? { ok: true, ...(status && { status }) }
 			: { ok: false, error: "unauthorized", ...(status && { status }) };
-	} catch {
+	} catch (error) {
+		console.error("[suite realtime] guest validation failed", error);
 		return { ok: false, error: "validation_failed" };
 	}
 };

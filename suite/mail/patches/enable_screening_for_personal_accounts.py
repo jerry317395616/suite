@@ -37,16 +37,12 @@ def enable_screening_for_personal_accounts() -> None:
             if has_custom_sieve_script_active(account):
                 continue
 
-            # Set the flag first so build_automation_sieve() sees screening as enabled and emits the gate.
             frappe.db.set_value("JMAP Account", account, "enable_screening", 1, update_modified=False)
             build_automation_sieve(account, activate=True)
             frappe.db.commit()
         except Exception:
             frappe.db.rollback()
-            log_mail_error(
-                "Enable Screening Patch Error",
-                f"Failed to enable screening for JMAP account {account}",
-            )
+            log_mail_error(f"Failed to enable screening for JMAP account {account}")
 
 
 def get_eligible_personal_accounts() -> list[str]:

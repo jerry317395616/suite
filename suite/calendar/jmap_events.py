@@ -10,7 +10,9 @@ merged ``SetResult`` for chunked calls) so callers read failures via
 ``suite.mail.jmap.get_set_error_message``.
 """
 
+from datetime import datetime
 from uuid import uuid7
+from zoneinfo import ZoneInfo
 
 from jmap.models.responses import SetResponse
 
@@ -70,6 +72,7 @@ def create_events(
             "participants": participants_map(event.get("participants")),
             "alerts": alerts_map(event.get("alerts")),
             "useDefaultAlerts": bool(event.get("use_default_alerts") or False),
+            "keywords": keywords_map(event.get("keywords")),
             "created": timestamp,
             "updated": timestamp,
         }
@@ -89,7 +92,10 @@ def update_events(
     events: list[dict],
     send_scheduling_messages: bool = False,
 ) -> SetResult:
-    """Updates calendar events from snake_case event rows (same shape the old service took)."""
+    """Updates calendar events from snake_case event rows (same shape the old service took).
+
+    A row without a uid keeps the stored one: Stalwart takes a `null` uid as an order to drop it,
+    and an event with no uid can no longer be read back."""
 
     payload = {}
     for event in events:
@@ -105,7 +111,6 @@ def update_events(
             "privacy": event.get("privacy"),
             "freeBusyStatus": event.get("free_busy_status"),
             "alerts": alerts_map(event.get("alerts")),
-            "uid": event["uid"],
             "organizerCalendarAddress": _mailto(organizer) if organizer else None,
             "status": event.get("status"),
             "isDraft": bool(event.get("is_draft") or False),
@@ -123,11 +128,12 @@ def update_events(
             "updated": utcnow(),
         }
 
-        # The caller may force a SEQUENCE bump (iTIP) so attendee clients apply the update
-        # instead of ignoring it as a duplicate. Only set it when provided; otherwise leave
-        # the server-managed value alone.
+        if uid := event.get("uid"):
+            payload[event["id"]]["uid"] = uid
         if (sequence := event.get("sequence")) is not None:
             payload[event["id"]]["sequence"] = int(sequence)
+        if (keywords := event.get("keywords")) is not None:
+            payload[event["id"]]["keywords"] = keywords_map(keywords)
 
     return chunked_set(
         client,
@@ -147,12 +153,25 @@ def get_events(client: SuiteJMAPClient, ids: list[str] | None = None) -> list[di
             h = b.calendars.calendar_event.get()
         events = h.result.items
     elif not ids:
-        # A query that matched nothing asks for nothing: `ids: []` is not "every event".
         events = []
     else:
         events = chunked_get(client, lambda b, chunk: b.calendars.calendar_event.get(ids=chunk), ids)
 
     return [e.to_wire() for e in events]
+
+
+def principal_ids_by_email(client: SuiteJMAPClient, emails: list[str]) -> dict[str, str]:
+    """The principal on this mail server that each address belongs to, by address.
+
+    An address the server does not know (another company's, a Gmail one) is left out. An alias
+    finds the principal it is an alias of.
+    """
+
+    if not emails:
+        return {}
+    with client.batch() as b:
+        handles = {email: b.add("Principal/query", {"filter": {"email": email}}) for email in emails}
+    return {email: h.result.ids[0] for email, h in handles.items() if h.result.ids}
 
 
 def get_calendars(client: SuiteJMAPClient, ids: list[str] | None = None) -> list[dict]:
@@ -292,7 +311,9 @@ def occurrences_from(
     yearly one had appeared once. The window is not optional — expansion is refused without
     one — which is why both ends are named; the near end is the caller's per series, since
     where a series' window should begin depends on how often it runs. A series with nothing in
-    its window is absent from the answer, as is one whose query the server refused.
+    its window is absent from the answer, as is one whose query the server refused. Each
+    occurrence is listed once, though Stalwart lists an overridden one twice when the series
+    carries a `sequence`, as a delivered invitation does.
     """
 
     with client.batch() as b:
@@ -312,7 +333,7 @@ def occurrences_from(
             for uid, after in after_by_uid.items()
         }
 
-    return {uid: list(h.result.ids) for uid, h in handles.items() if not h.error}
+    return {uid: list(dict.fromkeys(h.result.ids)) for uid, h in handles.items() if not h.error}
 
 
 def _queue_query(b, **arguments):
@@ -324,9 +345,40 @@ def _queue_query(b, **arguments):
     expand with AND/OR filters, and the search with a one-sided window — which Stalwart
     accepts, and which no bounded single condition reproduces (a series' occurrences past any
     horizon would be cut). The answer still parses as a typed QueryResponse.
+
+    A window's ends go out as the clock reads them in the query's `timeZone` (see
+    `_on_clock`); callers name them as instants.
     """
 
+    if arguments.get("filter") and arguments.get("timeZone"):
+        arguments["filter"] = _on_clock(arguments["filter"], ZoneInfo(arguments["timeZone"]))
     return b.add("CalendarEvent/query", omit_none(**arguments))
+
+
+def _on_clock(filter: dict, zone: ZoneInfo) -> dict:
+    """`filter` with every `after` and `before` instant, at any depth, as `zone`'s clock reads it.
+
+    draft-ietf-jmap-calendars has both as a LocalDateTime in the query's `timeZone`, and
+    Stalwart reads them so, ignoring a trailing `Z`: in India a window of 13:00Z-14:00Z found
+    the events at 1-2 pm there rather than at 6:30-7:30 pm, so the sidebar's today, sent as
+    UTC, lost every event after 6:30 pm. A value with no offset is already a clock time and
+    is left as it is.
+    """
+
+    if "conditions" in filter:
+        return {**filter, "conditions": [_on_clock(condition, zone) for condition in filter["conditions"]]}
+
+    return {
+        key: _clock_time(value, zone) if key in ("after", "before") and value else value
+        for key, value in filter.items()
+    }
+
+
+def _clock_time(value: str, zone: ZoneInfo) -> str:
+    instant = datetime.fromisoformat(value)
+    if instant.tzinfo is None:
+        return value
+    return instant.astimezone(zone).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def parse_event_blobs(client: SuiteJMAPClient, blob_ids: list[str]) -> dict:
@@ -342,8 +394,6 @@ def parse_event_blobs(client: SuiteJMAPClient, blob_ids: list[str]) -> dict:
         result["parsed"].update(
             {blob_id: [e.to_wire() for e in events] for blob_id, events in (response.parsed or {}).items()}
         )
-        # The server reports notFound/notParsable as blob-id arrays; keep the
-        # dict shape callers read (.keys()) by keying the ids.
         if response.not_found:
             result["notFound"].update(dict.fromkeys(response.not_found))
         if response.not_parsable:
@@ -428,6 +478,7 @@ def update_instance(
         "links": ("links", links_map),
         "participants": ("participants", participants_map),
         "use_default_alerts": ("useDefaultAlerts", lambda v: bool(v)),
+        "keywords": ("keywords", keywords_map),
     }
 
     out = {}
@@ -446,7 +497,6 @@ def update_instance(
 
     payload[id]["updated"] = utcnow()
 
-    # Bump the master SEQUENCE (iTIP) so attendees' clients accept the re-sent series.
     if sequence is not None:
         payload[id]["sequence"] = int(sequence)
 
@@ -508,9 +558,6 @@ def set_instance_participation_status(
     key = f"participants/{participant_uid}/participationStatus"
     status = participation_status.lower()
 
-    # JMAP refuses a patch whose parent isn't there, so the shape follows what is stored:
-    # a whole map only when the event carries no overrides at all, and otherwise the
-    # smallest write that touches this occurrence and no other.
     if not overrides:
         patch = {"recurrenceOverrides": {recurrence_id: {key: status}}}
     elif recurrence_id in overrides:
@@ -536,8 +583,6 @@ def remove_overrides(client: SuiteJMAPClient, id: str, recurrence_ids: list[str]
     if not id or not recurrence_ids:
         raise ValueError("Both 'id' and 'recurrence_ids' are required.")
 
-    # The nulls are the point of this patch (JMAP removes a key set to null), so they must
-    # reach the wire — nothing here goes through omit_none.
     payload = {f"recurrenceOverrides/{rid}": None for rid in recurrence_ids}
     payload["updated"] = utcnow()
 
@@ -636,6 +681,10 @@ def links_map(links: list[dict] | None = None) -> dict[str, dict] | None:
         return result
 
 
+def keywords_map(keywords: list[str] | None = None) -> dict[str, bool] | None:
+    return {keyword: True for keyword in keywords} if keywords else None
+
+
 def alerts_map(alerts: list[dict] | None = None) -> dict[str, dict] | None:
     if alerts:
         result = {}
@@ -647,7 +696,6 @@ def alerts_map(alerts: list[dict] | None = None) -> dict[str, dict] | None:
                     "offset": alert["offset"].upper(),
                 }
             elif alert["type"] == "AbsoluteTrigger":
-                # The API listens UTC: a naive value is read as UTC and sent as ``...Z``.
                 trigger = {
                     "@type": "AbsoluteTrigger",
                     "when": normalize_utc_z(alert["when"]),
@@ -677,8 +725,6 @@ def participants_map(participants: list[dict] | None = None) -> dict[str, dict] 
             calendar_address = f"mailto:{email}" if email else None
             schedule_agent = (participant.get("schedule_agent") or "").lower() or None
 
-            # A participant nobody schedules (a mailing list kept for display) gets no
-            # routing, whatever the reply expectation its members inherit.
             if expect_reply and schedule_agent != "none":
                 send_to = (
                     participant.get("send_to") or {"imip": calendar_address} if calendar_address else None

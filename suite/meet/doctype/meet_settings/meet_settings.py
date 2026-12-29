@@ -1,8 +1,9 @@
 # Copyright (c) 2025, Frappe and contributors
 # For license information, please see license.txt
 
-# import frappe
 from frappe.model.document import Document
+
+from suite.meet import flock
 
 
 class MeetSettings(Document):
@@ -15,8 +16,13 @@ class MeetSettings(Document):
         from frappe.types import DF
 
         allow_guest: DF.Check
-        codec_strategy: DF.Literal["svc", "simulcast"]
         enable_recording: DF.Check
+        flock_connection_source: DF.Data | None
+        flock_project: DF.Data | None
+        flock_secret: DF.Password | None
+        flock_url: DF.Data | None
+        flock_webhook_secret: DF.Password | None
     # end: auto-generated types
 
-    pass
+    def validate(self) -> None:
+        flock.keep_connection(self)

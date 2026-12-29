@@ -8,10 +8,6 @@ const ROOT = path.resolve(POLICY_DIR, "../../..");
 const ALLOWLIST_PATH = path.join(POLICY_DIR, "allowlist.json");
 const SOURCE_ROOTS = [
 	"frontend/src/apps/meet",
-	"frontend/recorder",
-	"suite/meet/types",
-	"suite/meet/sfu-server/src",
-	"suite/meet/recorder-server/src",
 	"e2e/meet",
 ];
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".vue"]);
@@ -189,6 +185,7 @@ export function runPolicy() {
 	const findings = SOURCE_ROOTS.flatMap((root) =>
 		filesUnder(path.join(ROOT, root)).flatMap((file) => {
 			const relativePath = path.relative(ROOT, file).split(path.sep).join("/");
+			if (relativePath === "frontend/src/apps/meet/client/generated.ts") return [];
 			return analyzeSource(relativePath, fs.readFileSync(file, "utf8"));
 		}),
 	).sort((left, right) =>

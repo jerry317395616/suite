@@ -1,0 +1,39 @@
+import { fromPartial } from '@total-typescript/shoehorn'
+import { expect, it } from 'vitest'
+
+import type { Thread } from '@/apps/mail/types'
+
+import { foldedToolbar, selectActions, type SelectHandlers } from './selectActions'
+
+const folded = () => {
+  const row = fromPartial<Thread>({
+    holds_received: 1,
+    can_archive: 1,
+    mailboxes: [],
+    seen: 1,
+    flagged: 0,
+    junk: 0,
+    pinned: 0,
+  })
+  const actions = selectActions(
+    () => [row],
+    () => ({ archive: false, trash: false, drafts: false, pinnable: true, snoozable: true }),
+    fromPartial<SelectHandlers>({}),
+  )
+  const filing = ['Move to', 'Folders'].map((label) => ({
+    label,
+    icon: 'lucide-folder',
+    options: [],
+  }))
+  return foldedToolbar(actions, filing)
+}
+const name = (entry: { label: string; shortLabel?: string }) => entry.shortLabel ?? entry.label
+
+it('keeps what is done to the mail as buttons and files the rest in the menu, in the toolbar order', () => {
+  const { buttons, menu } = folded()
+  expect(buttons.map(name)).toEqual(['Unread', 'Archive', 'Junk', 'Trash'])
+  expect(menu.map((group) => group.map(name))).toEqual([
+    ['Move to', 'Folders'],
+    ['Snooze', 'Pin', 'Star'],
+  ])
+})

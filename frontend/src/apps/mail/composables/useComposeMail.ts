@@ -1,640 +1,846 @@
-import { computed, inject, nextTick, onScopeDispose, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import type { Transaction } from '@tiptap/pm/state'
 import { watchDebounced } from '@vueuse/core'
-import { createResource, toast } from 'frappe-ui'
+import { toast } from 'frappe-ui'
 import { Mention } from 'frappe-ui/editor'
+import { computed, effectScope, inject, nextTick, onScopeDispose, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
+import { api, client, useMutation, type InputOf, type OutputOf } from '@/api'
+import { useDriveDialogs } from '@/apps/drive'
 import { getAttachmentUrl } from '@/apps/mail/resources'
-import { processInlineImages, raiseToast } from '@/apps/mail/utils'
-import { useUndo } from '@/apps/mail/utils/composables'
-import { createEditorBody } from '@/apps/mail/utils/editorBody'
-import { createMentionSuggestion } from '@/apps/mail/utils/mentionSuggestion'
-import { moveRecipient as moveRecipientBetweenFields } from '@/apps/mail/utils/recipientFields'
-import { undoSendPeriodOf } from '@/apps/mail/utils/undoSend'
+import type {
+  Attachment,
+  ComposeMailData,
+  DraftRecipient,
+  Identity,
+  UserResource,
+} from '@/apps/mail/types'
+import {
+  commitAfterUndo,
+  downloadUrlAsFile,
+  formatBytes,
+  raiseError,
+  raiseToast,
+} from '@/apps/mail/utils'
 import { injectAccountScope } from '@/apps/mail/utils/accountScope'
+import {
+  useComposeMail as useComposeRequest,
+  useDiscardingDrafts,
+  useListReload,
+  useUndo,
+} from '@/apps/mail/utils/composables'
+import { forgetDraftInList, showDraftInList } from '@/apps/mail/utils/draftsInList'
+import { createEditorBody } from '@/apps/mail/utils/editorBody'
+import { embeddedImagesIn, uploadEmbeddedImages } from '@/apps/mail/utils/embeddedImages'
+import { inertHtml } from '@/apps/mail/utils/html'
+import { processInlineImages } from '@/apps/mail/utils/inlineImages'
+import { createMentionSuggestion, type MentionCandidate } from '@/apps/mail/utils/mentionSuggestion'
+import { QuotedContentExtension } from '@/apps/mail/utils/quotedContentExtension'
+import {
+  moveRecipient as moveRecipientBetweenFields,
+  type RecipientField,
+} from '@/apps/mail/utils/recipientFields'
+import { suppressedExplanation } from '@/apps/mail/utils/submission'
+import {
+  CustomImageExtension,
+  mailEditorKit,
+  type uploadFunction,
+} from '@/apps/mail/utils/text-editor'
+import { undoSendPeriodOf } from '@/apps/mail/utils/undoSend'
+import { mailboxParam } from '@/apps/mail/utils/unifiedFolders'
+import { translate as __ } from '@/platform/translation'
 
-import type { ComposeMailData, DraftRecipient, Identity, UserResource } from '@/apps/mail/types'
-import type { RecipientField } from '@/apps/mail/utils/recipientFields'
-import type { MentionCandidate } from '@/apps/mail/utils/mentionSuggestion'
-
-/** The mounted TextEditor instance, as far as this composable cares about it. */
 interface EditorHost {
-	$el?: HTMLElement
-	editor?: {
-		commands: {
-			insertContent: (content: string) => void
-			focus: () => void
-			setTextSelection: (range: { from: number; to: number }) => void
-		}
-		state: {
-			doc: { descendants: (fn: (node: any) => void) => void }
-			selection: { from: number; to: number }
-		}
-	}
+  editor?: {
+    getHTML: () => string
+    commands: {
+      insertContent: (content: string) => void
+      focus: () => void
+      setTextSelection: (range: { from: number; to: number }) => void
+      command: (fn: (props: { tr: Transaction }) => boolean) => boolean
+    }
+    state: {
+      doc: {
+        descendants: (fn: (node: any) => void) => void
+      }
+      selection: { from: number; to: number }
+    }
+  } | null
 }
-
 interface ComposeMailOptions {
-	/** A draft being resumed, or the reply/forward this composition starts from. */
-	mailDetails?: ComposeMailData
-	/** Inline in a thread (desktop), rather than a composer of its own. */
-	isInThread?: boolean
-	reloadMails: () => void
-	/** Take the composer off screen — the dialog's v-model on desktop, a route pop on mobile. */
-	close: () => void
-	/** Whether the composer is still on screen. Drives whether a result is worth a toast. */
-	isOpen: () => boolean
-	/** Called instead of a server delete when discarding something never saved. */
-	onDiscardUnsaved?: () => void
-	/**
-	 * Fired the moment Discard is pressed, before the composer comes off screen — unlike
-	 * `onDiscardUnsaved`, which reports the outcome once the network is done. A host that shows the
-	 * draft somewhere else needs the earlier signal: `discardMail` closes first and deletes after,
-	 * so anything keyed on the composer being open takes the draft back for the moment in between.
-	 */
-	onDiscardStarted?: () => void
-	/** The mounted TextEditor, for mention bookkeeping and emoji insertion. */
-	host: () => EditorHost | null | undefined
-	/** Whether a file is still being attached. Sending must wait until it is part of the draft. */
-	isUploading?: () => boolean
-	/**
-	 * Where the mention dropdown should render. The dialog on desktop, which holds the rest of the
-	 * page inert; null anywhere `<body>` will do.
-	 */
-	mentionContainer?: () => HTMLElement | null
+  mailDetails?: ComposeMailData
+  isInThread?: boolean
+  autosave?: boolean
+  reloadMails: () => void
+  showSent?: () => Promise<void>
+  shownThread?: () => string | undefined
+  close: () => void
+  isOpen: () => boolean
+  onDiscardUnsaved?: () => void
+  onDiscardStarted?: () => void
+  host: () => EditorHost | null | undefined
+  root: () => HTMLElement | null | undefined
+  isUploading?: () => boolean
+  uploadInlineImage: typeof uploadFunction
 }
 
-/**
- * Everything a composition *is*, with no opinion on how it's laid out: the draft itself, saving,
- * sending, scheduling, discarding, attachments and mentions.
- *
- * Split out because compose has two very different shapes — a dialog on desktop, a full page on
- * mobile — and the only way to keep those from drifting into two subtly different mail clients is
- * for the behaviour to live in one place and only the markup to differ.
- */
+class UnsentImageError extends Error {}
+class OversizedImageError extends Error {
+  constructor(
+    readonly size: number,
+    readonly limit: number,
+  ) {
+    super()
+  }
+}
+
+const OPENS_IN_TAB = new Set([
+  'application/pdf',
+  'image/avif',
+  'image/bmp',
+  'image/gif',
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'text/plain',
+  'audio/aac',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/wav',
+  'audio/webm',
+  'audio/x-wav',
+  'video/mp4',
+  'video/ogg',
+  'video/quicktime',
+  'video/webm',
+])
+
 export const useComposeMail = (options: ComposeMailOptions) => {
-	const { mailDetails, isInThread = false, reloadMails, close, isOpen, host } = options
-
-	// A composer that has gone away must not still be writing drafts of its own accord. Saving is
-	// debounced by two seconds, and the timer outlives the component: pop a draft out inside that
-	// window and the editor left behind in the thread would wake up and create a second draft, next
-	// to the one the composer window creates. The window's copy is the only one that should land.
-	//
-	// Stopping the watcher is not enough to arrange that. @vueuse's debounceFilter keeps its timer
-	// in a closure and returns only the watch handle, so a call already pending arrives whether or
-	// not anything is still listening — which is why the guard is a flag read at the last moment.
-	//
-	// It gates the debounced callback and nothing else. An explicit save is a decision, not a
-	// leftover timer, and the composer makes one on the way out: Vue's unmountComponent stops the
-	// effect scope — running this hook — before it so much as queues `onUnmounted`, which is a
-	// post-render effect on top of that, so a `saveDraft` gated on disposal would be a no-op exactly
-	// when it is needed most, and everything typed since the last tick would go with the component.
-	let disposed = false
-	onScopeDispose(() => (disposed = true))
-
-	const router = useRouter()
-	const route = useRoute()
-
-	// Sends as the enclosing pane's account (the thread's owning account in All Inboxes, the active
-	// one everywhere else): identities, the default outgoing address and every draft call resolve
-	// through this scope.
-	const user = inject('$user') as UserResource
-	const scope = injectAccountScope()
-	const { accountId: scopeAccountId, identities, mailboxIds } = scope
-
-	const getIdentity = (email: string) =>
-		identities.value.data?.find((identity: Identity) => identity.email === email)
-
-	const viewSentMessage = (threadID: string) =>
-		router.push({
-			name: 'mail-mail',
-			params: { accountId: scopeAccountId.value, mailbox: mailboxIds.value.sent, threadID },
-		})
-
-	const getDefaultFromEmail = () => {
-		const identityEmails = identities.value.data?.map((i: Identity) => i.email) ?? []
-		const defaultOutgoingEmail = scope.account.value?.default_outgoing_email
-		// Matched case-insensitively; the identity's own spelling is what goes out.
-		const identityMatching = (email?: string) =>
-			identityEmails.find((e) => e.toLowerCase() === email?.toLowerCase())
-
-		return (
-			identityMatching(mailDetails?.from_email) ??
-			identityMatching(defaultOutgoingEmail) ??
-			identityEmails[0] ??
-			// An account with no identities at all still has to send as somebody.
-			user.data.name
-		)
-	}
-
-	const mail = reactive<ComposeMailData>({
-		name: mailDetails?.name || '',
-		id: mailDetails?.id || '',
-		from_email: getDefaultFromEmail(),
-		to: mailDetails?.to || [],
-		cc: mailDetails?.cc || [],
-		bcc: mailDetails?.bcc || [],
-		attachments: mailDetails?.attachments || [],
-		subject: mailDetails?.subject || '',
-		html_body: mailDetails?.html_body || '',
-		quoted_content: mailDetails?.quoted_content || '',
-		in_reply_to: mailDetails?.in_reply_to || '',
-		in_reply_to_id: mailDetails?.in_reply_to_id || '',
-		forwarded_from_id: mailDetails?.forwarded_from_id || '',
-	})
-
-	const originalMail = ref<ComposeMailData>()
-	const updateOriginalMail = () => (originalMail.value = JSON.parse(JSON.stringify(mail)))
-	const isDraftUpdated = computed(() => JSON.stringify(mail) !== JSON.stringify(originalMail.value))
-
-	// ── What's in the mail ──────────────────────────────────────────────────────────────────────
-
-	const isRecipientsEmpty = computed(() => [mail.to, mail.cc, mail.bcc].every((d) => !d.length))
-
-	/**
-	 * Re-addressing someone: To → Cc, Cc → Bcc, either way round. Held here because the draft owns
-	 * all three lists and a recipient field owns only its own — a field asked to give someone up has
-	 * nowhere to put them.
-	 */
-	const moveRecipient = (recipient: DraftRecipient, from: RecipientField, to: RecipientField) =>
-		moveRecipientBetweenFields(mail, recipient.email, from, to)
-
-	const isBodyEmpty = computed(() => {
-		if (!mail.html_body) return true
-
-		const element = document.createElement('div')
-		element.innerHTML = mail.html_body
-
-		return !element.textContent?.trim() && element.querySelector('img, video, svg') === null
-	})
-
-	const isMailEmpty = computed(
-		() =>
-			!mail.subject &&
-			!mail.quoted_content &&
-			!mail.attachments?.length &&
-			isRecipientsEmpty.value &&
-			isBodyEmpty.value,
-	)
-
-	// The editor takes the unfolded body as new content, and leaves the quote selected: the next
-	// keystroke would type it away. The caret goes back to where the writer left it.
-	const openQuotedContent = () => {
-		const editor = host()?.editor
-		const caret = editor?.state.selection
-		mail.html_body += `<br>${mail.quoted_content}`
-		mail.quoted_content = ''
-		if (editor && caret)
-			nextTick(() => editor.commands.setTextSelection({ from: caret.from, to: caret.to }))
-	}
-
-	// ── Signature ───────────────────────────────────────────────────────────────────────────────
-
-	// The wrapper is what lets the text/plain alternative introduce the block with RFC 3676's
-	// "-- " separator; by the time a body reaches the server the signature is ordinary markup.
-	// Gated on the HTML form, which is the one actually inserted.
-	const buildSignature = (email?: string) => {
-		const identity = getIdentity(email!)
-		return identity?.html_signature
-			? '<div><br></div><div><br></div><div class="frappe_mail_signature">' +
-					identity.html_signature +
-					'</div>'
-			: ''
-	}
-
-	const bodyText = (html: string) => {
-		const element = document.createElement('div')
-		element.innerHTML = html || ''
-		return element.textContent?.trim() ?? ''
-	}
-
-	// A draft that already exists on the server arrives with the body it was left with, and an empty
-	// one is a decision: the signature was deleted and the draft saved that way. So nothing is put
-	// back into it — not on the way in (this watcher is immediate, and a composer starts afresh every
-	// time a draft is opened), and not when the identity changes later.
-	//
-	// A composition that has never been saved is the other case entirely: its empty body is merely
-	// empty, and is where a signature belongs.
-	const isSavedDraft = !!mailDetails?.id
-
-	// A fresh composition can open with prefilled content — a forward's header block. It rides
-	// along untouched: the signature is inserted above it, and the pristine-body comparison
-	// below includes it.
-	const prefilledBody = isSavedDraft ? '' : mailDetails?.html_body || ''
-
-	// Swap the signature when the From identity changes — but only while the body is still the
-	// auto-inserted signature (or empty/prefilled), so a message the user has written isn't
-	// overwritten. Compared by text so the editor's HTML normalization doesn't defeat the match.
-	watch(
-		() => mail.from_email,
-		(val, oldVal) => {
-			if (isBodyEmpty.value && isSavedDraft) return
-			if (
-				isBodyEmpty.value ||
-				bodyText(mail.html_body) === bodyText(buildSignature(oldVal) + prefilledBody)
-			)
-				mail.html_body = buildSignature(val) + prefilledBody
-		},
-		{ immediate: true },
-	)
-
-	// ── Sending, saving, discarding ─────────────────────────────────────────────────────────────
-
-	const isSavingDraft = ref(false)
-	const isDiscarding = ref(false)
-
-	// Discarding is the end of this composition, and nothing may save after it. `isDiscarding` cannot
-	// say that on its own: the host clears it through `onClosed` as soon as the composer is off
-	// screen, which is well before the component is torn down — so the save on the way out would find
-	// the flag down and write back a draft that is already being deleted, or worse, create one for a
-	// message that was never saved in the first place. This one is not cleared, because there is
-	// nothing to come back to.
-	let discarded = false
-
-	// Set by a draft save made inside a thread, cleared by paying it. See onMailUpdateSuccess.
-	let listOwesReload = false
-
-	/**
-	 * Bring the list up to date with the draft, once the editor is done with it.
-	 *
-	 * Called on the way out, after the last save has landed — earlier and the reload would fetch the
-	 * draft as it was a keystroke ago and put that back on screen.
-	 */
-	const payListDebt = () => {
-		if (!listOwesReload) return
-		listOwesReload = false
-		reloadMails()
-	}
-
-	const saveDraft = async () => {
-		if (discarded || !isDraftUpdated.value || isLoading.value || isDiscarding.value) return
-
-		isSavingDraft.value = true
-		if (mail.id) await updateDraft.submit({ submit: false })
-		else if (!isMailEmpty.value) await createMail.submit({ save_as_draft: true })
-		isSavingDraft.value = false
-	}
-
-	watchDebounced(
-		mail,
-		() => {
-			if (disposed) return
-			saveDraft()
-		},
-		{ debounce: 2000 },
-	)
-
-	// The Undo toast lives for the period the server actually held delivery for (it echoes it back
-	// with the send result; the hold is that plus a few seconds' grace, so a last-moment Undo still
-	// lands in time). The user's own setting is only a fallback for a result without one: the
-	// setting can change under a mounted composer (Settings, Desk, another tab), and a toast timed
-	// from a stale copy would either vanish early or offer an Undo the server can no longer honour.
-	const undoSendWindowMs = (period?: number | null) =>
-		(period ?? undoSendPeriodOf(user.data)) * 1000
-
-	// A plain Send holds delivery for the undo window ('undo'); Schedule send passes an explicit time
-	// ('scheduled'). Both come back as 'Submitted' with a send_at, so the toast has to know which one
-	// it confirms — and which account it went out as. The scope follows the active account, and the
-	// hold is long enough to switch accounts in, so an undo names the account pinned at send time
-	// rather than whichever the scope has moved on to.
-	const sendMode = ref<'undo' | 'scheduled'>('undo')
-	let sentAs = scopeAccountId.value
-
-	const sendMail = async (sendAt?: string) => {
-		if (deleteMail.loading) return
-
-		if (options.isUploading?.())
-			return raiseToast(__('Please wait for attachments to finish uploading.'), 'error')
-
-		if (isRecipientsEmpty.value)
-			return raiseToast(__('Please add at least one recipient.'), 'error')
-
-		sendMode.value = sendAt ? 'scheduled' : 'undo'
-		isSavingDraft.value = false
-		close()
-		if (createMail.loading) await createMail.promise
-		if (updateDraft.loading) await updateDraft.promise
-
-		sentAs = scopeAccountId.value
-		if (mail.id) updateDraft.submit({ submit: true, send_at: sendAt, undo_send: !sendAt })
-		else createMail.submit({ save_as_draft: false, send_at: sendAt, undo_send: !sendAt })
-	}
-
-	const discardMail = async () => {
-		if (deleteMail.loading) return
-
-		discarded = true
-		isDiscarding.value = true
-		// Before close(), and synchronously: the host has to learn the draft is going while it is
-		// still on screen. Told afterwards, it sees the composer close first and puts the draft
-		// back for as long as the delete takes.
-		options.onDiscardStarted?.()
-		close()
-		if (createMail.loading) await createMail.promise
-		if (updateDraft.loading) await updateDraft.promise
-		if (mail.id) deleteMail.submit()
-		else options.onDiscardUnsaved?.()
-	}
-
-	/** Reset the in-flight flags once the composer is off screen. */
-	const onClosed = () => {
-		isDiscarding.value = false
-		isSavingDraft.value = false
-	}
-
-	// Schedule send (FUTURERELEASE)
-
-	const showScheduleModal = ref(false)
-
-	const openScheduleModal = () => {
-		if (isRecipientsEmpty.value)
-			return raiseToast(__('Please add at least one recipient.'), 'error')
-
-		showScheduleModal.value = true
-	}
-
-	const scheduleSend = (sendAt: string) => sendMail(sendAt)
-
-	// Undo send: Send actually scheduled delivery a few seconds out (a server-side hold), so undoing
-	// is just cancelling that submission — the message lands back in Drafts.
-	const undoSend = createResource({
-		url: 'suite.mail.api.scheduled.cancel_scheduled_mail',
-		makeParams: ({ account, id }: { account: string; id: string }) => ({ account, id }),
-		onSuccess: () => {
-			reloadMails()
-			raiseToast(__('Sending undone. The message is back in your drafts.'))
-		},
-		onError: (error: { message: string }) => raiseToast(error.message, 'error'),
-	})
-
-	const { setUndoAction, retireUndoAction } = useUndo()
-
-	// The sent toast, with Undo on it for as long as the server holds delivery. The same undo goes in
-	// the ⌘Z slot for the same time, so the key that takes back an archive takes back a send too.
-	// The two are one action: whichever fires takes the toast and the slot with it, so the other
-	// cannot cancel twice. When the window closes the slot is only vacated if it is still this
-	// send's — a list action taken since has its own undo in there, and the toasts are its.
-	//
-	// It outlives the view it was sent from: cancelling a hold is a server call, as good from the
-	// Outbox or the Screener as from the inbox, and looking at Sent right after sending is exactly
-	// when a typo gets noticed.
-	const offerUndoSend = (
-		account: string,
-		submissionId: string,
-		windowMs: number,
-		threadId?: string,
-	) => {
-		const undoSendNow = () => {
-			toast.dismiss(sentToast)
-			retireUndoAction(undoSendNow)
-			undoSend.submit({ account, id: submissionId })
-		}
-		setUndoAction(undoSendNow, { outlivesView: true })
-		setTimeout(() => retireUndoAction(undoSendNow), windowMs)
-
-		// Two buttons, and they are not equals: Undo expires with the toast, so it takes the urgent
-		// slot; View is an aside you could reach any time from Sent, offered only when the thread
-		// isn't already the one in front of you.
-		const sentToast = raiseToast(
-			__('Message sent.'),
-			'success',
-			{ label: __('Undo'), onClick: undoSendNow },
-			windowMs,
-			threadId && route.params.threadID !== threadId
-				? { label: __('View'), onClick: () => viewSentMessage(threadId) }
-				: undefined,
-		)
-	}
-
-	const onMailUpdateSuccess = ({
-		id,
-		status,
-		error,
-		thread_id,
-		submission_id,
-		send_at,
-		undo_send_period,
-	}: {
-		name: string
-		id: string
-		status: string
-		error: string
-		thread_id?: string
-		/** The held delivery's EmailSubmission id — what Undo cancels. */
-		submission_id?: string
-		/** Set when the server is holding delivery (undo window or scheduled send). */
-		send_at?: string
-		/** Seconds the server held an undo-send for, before its grace; null for a scheduled send. */
-		undo_send_period?: number | null
-	}) => {
-		if (id) mail.id = id
-		updateOriginalMail()
-		if (error) return raiseToast(error, 'error')
-		if (isDiscarding.value) return
-
-		if (!isInThread || status === 'Submitted') reloadMails()
-		// In a thread the list is where the messages come from — the pane is built from the rows the
-		// list is holding, not from a fetch of its own. So a draft saved in here goes to the server
-		// and the list goes on holding the version from before this sitting: leave the thread, open
-		// it again, and the edits are not there. Nothing was lost; the list simply never asked again.
-		//
-		// It cannot be a reload on each autosave, which is why this is a debt and not a call: that
-		// rebuilds the thread around the reader every couple of seconds, mid-sentence. It is settled
-		// when the editor goes — see `payListDebt`.
-		else if (status === 'Drafted') listOwesReload = true
-
-		if (isOpen()) return
-
-		if (status === 'Drafted' && isSavingDraft.value) raiseToast(__('Draft saved.'))
-		else if (status === 'Submitted' && send_at && submission_id && sendMode.value === 'undo')
-			offerUndoSend(sentAs, submission_id, undoSendWindowMs(undo_send_period), thread_id)
-		else if (status === 'Submitted' && send_at && sendMode.value === 'scheduled')
-			raiseToast(__('Send scheduled.'), 'success', {
-				label: __('View'),
-				onClick: () =>
-					router.push({
-						name: 'mail-outbox',
-						params: { accountId: scopeAccountId.value },
-					}),
-			})
-		else if (status === 'Submitted')
-			raiseToast(
-				__('Message sent.'),
-				'success',
-				// No View action when the sent mail's thread is already open in front of the user.
-				thread_id && route.params.threadID !== thread_id
-					? { label: __('View'), onClick: () => viewSentMessage(thread_id) }
-					: undefined,
-			)
-	}
-
-	// ── Resources ───────────────────────────────────────────────────────────────────────────────
-
-	const createMail = createResource({
-		url: 'suite.mail.api.mail.create_mail',
-		makeParams: ({
-			save_as_draft,
-			send_at,
-			undo_send,
-		}: {
-			save_as_draft: boolean
-			send_at?: string
-			undo_send?: boolean
-		}) => ({
-			account: scopeAccountId.value,
-			...mail,
-			...processInlineImages(mail, { sending: !save_as_draft }),
-			from_name: getIdentity(mail.from_email!)._name,
-			save_as_draft,
-			send_at,
-			undo_send,
-		}),
-		onSuccess: onMailUpdateSuccess,
-		onError: (error: { message: string }) => raiseToast(error.message, 'error'),
-	})
-
-	const updateDraft = createResource({
-		url: 'suite.mail.api.mail.update_draft_mail',
-		makeParams: ({
-			submit,
-			send_at,
-			undo_send,
-		}: {
-			submit: boolean
-			send_at?: string
-			undo_send?: boolean
-		}) => ({
-			account: scopeAccountId.value,
-			...mail,
-			...processInlineImages(mail, { sending: submit }),
-			from_name: getIdentity(mail.from_email!)._name,
-			submit,
-			send_at,
-			undo_send,
-		}),
-		onSuccess: onMailUpdateSuccess,
-		onError: (error: { message: string }) => raiseToast(error.message, 'error'),
-	})
-
-	const deleteMail = createResource({
-		url: 'suite.mail.api.mail.delete_mail',
-		makeParams: () => ({ account: scopeAccountId.value, id: mail.id }),
-		onSuccess: () => {
-			reloadMails()
-			raiseToast(__('Draft discarded.'))
-		},
-		onError: (error: { message: string }) => raiseToast(error.message, 'error'),
-	})
-
-	const isLoading = computed(() => createMail.loading || updateDraft.loading || deleteMail.loading)
-
-	// ── Attachments ─────────────────────────────────────────────────────────────────────────────
-
-	const openAttachment = async (blob_id?: string, type?: string) => {
-		if (!blob_id) return
-
-		// Opened up front, while the click's user activation is still live: Safari blocks
-		// window.open() once the gesture has expired, which it has by the time the attachment has
-		// been fetched. A null tab means the popup blocker got it — retrying after the fetch would
-		// hit the same block, so just say so.
-		const tab = window.open('', '_blank')
-		if (!tab) return raiseToast(__('Allow popups to open attachments.'), 'error')
-
-		try {
-			tab.location.href = await getAttachmentUrl(blob_id, type, scopeAccountId.value)
-		} catch {
-			tab.close()
-		}
-	}
-
-	// ── Mentions ────────────────────────────────────────────────────────────────────────────────
-
-	// Picking a mention adds that person to To — reaching back up to the recipient fields is the trip
-	// the shortcut exists to save. Only the pick adds, so a mention arriving with pasted or forwarded
-	// content doesn't quietly address the mail to anyone.
-	//
-	// Recipients this composer added that way, and only those: deleting the mention takes them back
-	// out again, while someone typed into To by hand and then mentioned stays put — the mention
-	// didn't put them there and doesn't get to remove them.
-	const mentionedRecipients = new Set<string>()
-
-	const addMentionedRecipient = ({ email, display_name, image }: MentionCandidate) => {
-		if ([...mail.to, ...mail.cc, ...mail.bcc].some((r) => r.email === email)) return
-
-		mail.to.push({ email, display_name, image })
-		mentionedRecipients.add(email)
-	}
-
-	const dropUnmentionedRecipients = () => {
-		const editor = host()?.editor
-		if (!editor || !mentionedRecipients.size) return
-
-		const mentioned = new Set<string>()
-		editor.state.doc.descendants((node) => {
-			if (node.type.name === 'mention' && node.attrs.id) mentioned.add(node.attrs.id)
-		})
-
-		for (const email of mentionedRecipients) {
-			// Still named somewhere in the body — mentioning someone twice and deleting one of the
-			// two keeps them addressed.
-			if (mentioned.has(email)) continue
-
-			mail.to = mail.to.filter((recipient) => recipient.email !== email)
-			mentionedRecipients.delete(email)
-		}
-	}
-
-	const mentionExtensions = [
-		// The inline node. Its own `@` suggester stays inert with no item source of its own — the
-		// search below is the one wired up.
-		Mention,
-		createMentionSuggestion({
-			account: () => scopeAccountId.value,
-			onSelect: addMentionedRecipient,
-			container: () => options.mentionContainer?.() ?? null,
-		}),
-	]
-
-	const appendEmoji = (emoji: string) => {
-		const editor = host()?.editor
-		editor?.commands.insertContent(emoji)
-		editor?.commands.focus()
-	}
-
-	const editorBody = createEditorBody()
-	const editorContent = computed(() => editorBody.toEditor(mail.html_body))
-	const onEditorChange = (value: string) => {
-		mail.html_body = editorBody.fromEditor(value)
-		dropUnmentionedRecipients()
-	}
-
-	return {
-		mail,
-		scope,
-		scopeAccountId,
-		identities,
-		getIdentity,
-		updateOriginalMail,
-		isDraftUpdated,
-		isRecipientsEmpty,
-		moveRecipient,
-		isBodyEmpty,
-		isMailEmpty,
-		isLoading,
-		isSavingDraft,
-		isDiscarding,
-		saveDraft,
-		payListDebt,
-		sendMail,
-		discardMail,
-		onClosed,
-		showScheduleModal,
-		openScheduleModal,
-		scheduleSend,
-		openQuotedContent,
-		openAttachment,
-		mentionExtensions,
-		appendEmoji,
-		editorContent,
-		onEditorChange,
-	}
+  const { mailDetails, isInThread = false, reloadMails, close, isOpen, host } = options
+
+  let disposed = false
+  const { requestCompose } = useComposeRequest()
+  const { requestListReload } = useListReload()
+  const { holdDraft, releaseDraft, restoreDraft } = useDiscardingDrafts()
+  onScopeDispose(() => (disposed = true))
+  const router = useRouter()
+  const route = useRoute()
+
+  const user = inject<UserResource>('$user')
+  if (!user) throw new Error('Mail user resource is not provided')
+  const scope = injectAccountScope()
+  const { accountId: scopeAccountId, identities, mailboxIds } = scope
+  const getIdentity = (email: string) =>
+    identities.value.data?.find((identity: Identity) => identity.email === email)
+  const accountPath = () => `/mail/account/${encodeURIComponent(scopeAccountId.value)}`
+  const shownThread = () => options.shownThread?.() ?? route.params.threadID
+  const viewSentAction = (threadID: string | null | undefined) => {
+    const sentId = mailboxIds.value.sent
+    if (!threadID || !sentId || shownThread() === threadID) return undefined
+    return {
+      label: __('View'),
+      onClick: () => {
+        const sent = mailboxParam(sentId, scope.mailboxes.value.data)
+        return router.push(
+          `${accountPath()}/mailbox/${encodeURIComponent(sent)}/${encodeURIComponent(threadID)}`,
+        )
+      },
+    }
+  }
+  const getDefaultFromEmail = () => {
+    const identityEmails = identities.value.data?.map((i: Identity) => i.email) ?? []
+    const defaultOutgoingEmail = scope.account.value?.default_outgoing_email
+    const identityMatching = (email?: string | null) =>
+      identityEmails.find((e) => e.toLowerCase() === email?.toLowerCase())
+    return (
+      identityMatching(mailDetails?.from_email) ??
+      identityMatching(defaultOutgoingEmail) ??
+      identityEmails[0] ??
+      user.data.email
+    )
+  }
+  const mail = reactive({
+    name: mailDetails?.name || '',
+    id: mailDetails?.id || '',
+    from_email: getDefaultFromEmail(),
+    to: mailDetails?.to || [],
+    cc: mailDetails?.cc || [],
+    bcc: mailDetails?.bcc || [],
+    attachments: mailDetails?.attachments || [],
+    subject: mailDetails?.subject || '',
+    html_body: mailDetails?.html_body || '',
+    quoted_content: mailDetails?.quoted_content || '',
+    in_reply_to: mailDetails?.in_reply_to || '',
+    in_reply_to_id: mailDetails?.in_reply_to_id || '',
+    forwarded_from_id: mailDetails?.forwarded_from_id || '',
+    composed: true,
+  })
+  const originalMail = ref<ComposeMailData>()
+  const updateOriginalMail = (saved = JSON.stringify(mail)) =>
+    (originalMail.value = { ...JSON.parse(saved), id: mail.id })
+  const isDraftUpdated = computed(() => JSON.stringify(mail) !== JSON.stringify(originalMail.value))
+
+  const isRecipientsEmpty = computed(() => [mail.to, mail.cc, mail.bcc].every((d) => !d.length))
+
+  const moveRecipient = (recipient: DraftRecipient, from: RecipientField, to: RecipientField) =>
+    moveRecipientBetweenFields(mail, recipient.email, from, to)
+  const isBodyEmpty = computed(() => {
+    if (!mail.html_body) return true
+    const element = inertHtml(mail.html_body)
+    return !element.textContent?.trim() && element.querySelector('img, video, svg') === null
+  })
+  const isMailEmpty = computed(
+    () =>
+      !mail.subject &&
+      !mail.quoted_content &&
+      !mail.attachments?.length &&
+      isRecipientsEmpty.value &&
+      isBodyEmpty.value,
+  )
+  const fieldsOf = () =>
+    JSON.stringify([
+      mail.to,
+      mail.cc,
+      mail.bcc,
+      mail.subject,
+      mail.attachments,
+      mail.quoted_content,
+    ])
+  const openedWith = fieldsOf()
+  const isUntouched = computed(
+    () =>
+      !isSavedDraft &&
+      fieldsOf() === openedWith &&
+      bodyText(mail.html_body) === bodyText(buildSignature(mail.from_email) + prefilledBody) &&
+      imageCount(mail.html_body) === imageCount(buildSignature(mail.from_email) + prefilledBody),
+  )
+  const openQuotedContent = () => {
+    const editor = host()?.editor
+    const caret = editor?.state.selection
+    mail.html_body += `<div><br></div>${mail.quoted_content}`
+    mail.quoted_content = ''
+    if (editor && caret)
+      nextTick(() => editor.commands.setTextSelection({ from: caret.from, to: caret.to }))
+  }
+
+  const buildSignature = (email?: string) => {
+    const identity = getIdentity(email!)
+    return identity?.html_signature
+      ? '<div><br></div><div><br></div><div class="frappe_mail_signature">' +
+          identity.html_signature +
+          '</div>'
+      : ''
+  }
+  const imageCount = (html: string) => (html?.match(/<img\b/gi) ?? []).length
+  const bodyText = (html: string) => inertHtml(html || '').textContent?.trim() ?? ''
+
+  const isSavedDraft = !!mailDetails?.id || !!mailDetails?.composed
+
+  const prefilledBody = isSavedDraft ? '' : mailDetails?.html_body || ''
+
+  watch(
+    () => identities.value.data,
+    (loaded) => {
+      if (loaded?.length && !getIdentity(mail.from_email)) mail.from_email = getDefaultFromEmail()
+    },
+  )
+
+  watch(
+    () => buildSignature(mail.from_email),
+    (signature, previous) => {
+      if (isBodyEmpty.value && isSavedDraft) return
+      if (
+        isBodyEmpty.value ||
+        bodyText(mail.html_body) === bodyText((previous ?? '') + prefilledBody)
+      ) {
+        mail.html_body = signature + prefilledBody
+        void nextTick(() => host()?.editor?.commands.setTextSelection({ from: 0, to: 0 }))
+      }
+    },
+    {
+      immediate: true,
+    },
+  )
+
+  const isSavingDraft = ref(false)
+  const isDiscarding = ref(false)
+  const isSaveFailed = ref(false)
+
+  let discarded = false
+
+  let listOwesReload = false
+  let shownInList: { account: string; threadId: string } | undefined
+  const forgetShownDraft = () => {
+    if (shownInList) forgetDraftInList(shownInList.account, shownInList.threadId)
+    shownInList = undefined
+  }
+
+  const payListDebt = () => {
+    if (!listOwesReload) return
+    listOwesReload = false
+    reloadMails()
+  }
+  const formerIds = new Set<string>()
+  let pendingSave: Promise<void> | undefined
+  const isSending = ref(false)
+  let submitted = false
+  let heldFocus = false
+  const holdKeys = (e: KeyboardEvent) => {
+    if (!isSending.value || !heldFocus) return
+    const focused = document.activeElement
+    if (!focused || focused === document.body) e.stopPropagation()
+  }
+  window.addEventListener('keydown', holdKeys, true)
+  onScopeDispose(() => window.removeEventListener('keydown', holdKeys, true))
+  let saving: Promise<void> | undefined
+  const saveDraft = (): Promise<void> => {
+    if (pendingSave) return saving ?? Promise.resolve()
+    return (saving = saveNow())
+  }
+  const saveNow = async () => {
+    if (
+      isSending.value ||
+      submitted ||
+      discarded ||
+      !isDraftUpdated.value ||
+      isLoading.value ||
+      isDiscarding.value
+    )
+      return
+    isSavingDraft.value = true
+    pendingSave = mail.id
+      ? updateDraftSubmit({
+          submit: false,
+        })
+      : !isMailEmpty.value
+        ? createMailSubmit({
+            save_as_draft: true,
+          })
+        : Promise.resolve()
+    try {
+      await pendingSave
+      isSaveFailed.value = false
+    } catch {
+      isSaveFailed.value = true
+      if (!isOpen()) keepUnsavedDraft()
+    } finally {
+      isSavingDraft.value = false
+      pendingSave = undefined
+    }
+    if (!isSaveFailed.value && !isOpen()) await saveDraft()
+  }
+  watchDebounced(
+    mail,
+    () => {
+      if (disposed || options.autosave === false || isUntouched.value) return
+      saveDraft()
+    },
+    {
+      debounce: 2000,
+    },
+  )
+
+  const onOpened = () => (mailDetails?.restored ? void saveDraft() : updateOriginalMail())
+
+  const undoSendWindowMs = (period?: number | null) =>
+    (period ?? undoSendPeriodOf(user.data)) * 1000
+
+  const sendMode = ref<'undo' | 'scheduled'>('undo')
+  let sentAs = scopeAccountId.value
+  const sendMail = async (sendAt?: string) => {
+    if (isSending.value || submitted) return
+    if (isUploading.value) {
+      const message = __('Wait for attachments to finish uploading')
+      if (sendAt) throw new Error(message)
+      return raiseToast(message, 'error')
+    }
+    if (isRecipientsEmpty.value) {
+      const message = __('Add at least one recipient')
+      if (sendAt) throw new Error(message)
+      return raiseToast(message, 'error')
+    }
+    sendMode.value = sendAt ? 'scheduled' : 'undo'
+    isSavingDraft.value = false
+    heldFocus = !!options.root()?.contains(document.activeElement)
+    isSending.value = true
+    try {
+      await pendingSave
+      sentAs = scopeAccountId.value
+      if (mail.id)
+        await updateDraftSubmit({
+          submit: true,
+          send_at: sendAt,
+          undo_send: !sendAt,
+        })
+      else
+        await createMailSubmit({
+          save_as_draft: false,
+          send_at: sendAt,
+          undo_send: !sendAt,
+        })
+      submitted = true
+      close()
+    } catch (error) {
+      if (sendAt) throw error
+      if (error instanceof UnsentImageError) raiseToast(error.message, 'error')
+    } finally {
+      isSending.value = false
+      if (!submitted && heldFocus) void nextTick(() => host()?.editor?.commands.focus())
+    }
+  }
+  const keepUnsavedDraft = () => {
+    const draft: ComposeMailData = JSON.parse(JSON.stringify(mail))
+    const account = scopeAccountId.value
+    toast.error(__('Draft not saved'), {
+      description: __('Your changes are kept here until you reopen the draft'),
+      duration: Infinity,
+      action: {
+        label: __('Reopen'),
+        onClick: () => requestCompose({ ...draft, account, restored: true }),
+      },
+    })
+  }
+  const discardMail = async () => {
+    isDiscarding.value = true
+    try {
+      await pendingSave
+    } catch {}
+    const draft: ComposeMailData = JSON.parse(JSON.stringify(mail))
+    const account = scopeAccountId.value
+    const thread = isInThread && draft.id ? router.currentRoute.value.fullPath : undefined
+    discarded = true
+    forgetShownDraft()
+    options.onDiscardUnsaved?.()
+    options.onDiscardStarted?.()
+    close()
+    isDiscarding.value = false
+    if (isUntouched.value) {
+      if (draft.id)
+        void client
+          .mutation(api.mail.messages.deleteDraft, { account, id: draft.id })
+          .then(requestListReload, () => {})
+      return
+    }
+    const heldIds = draft.id ? [draft.id, ...formerIds] : []
+    heldIds.forEach(holdDraft)
+    commitAfterUndo({
+      message: __('Draft discarded'),
+      removal: draft.id
+        ? { kind: 'draft', account, id: draft.id }
+        : { kind: 'messages', names: [] },
+      onSent: requestListReload,
+      restore: () => {
+        if (thread) {
+          const copy = { ...draft, account, restored: true }
+          heldIds.forEach((id) => restoreDraft(id, copy))
+          requestListReload()
+          if (router.currentRoute.value.fullPath !== thread) void router.push(thread)
+          return
+        }
+        heldIds.forEach(releaseDraft)
+        requestCompose({ ...draft, account, restored: true })
+      },
+      undoSlot: {
+        set: (action) => setUndoAction(action, { outlivesView: true }),
+        retire: retireUndoAction,
+      },
+    })
+  }
+
+  const onClosed = () => {
+    isDiscarding.value = false
+    isSavingDraft.value = false
+  }
+
+  const showScheduleModal = ref(false)
+  const openScheduleModal = () => {
+    if (isRecipientsEmpty.value) return raiseToast(__('Add at least one recipient'), 'error')
+    showScheduleModal.value = true
+  }
+  const remindAt = ref<string>()
+  const setRemindAt = async (at?: string) => {
+    remindAt.value = at
+  }
+
+  const scheduleSend = (sendAt: string) => sendMail(sendAt)
+
+  const undoSend = useMutation(api.mail.scheduled.cancel)
+  async function undoSendSubmit({ account, id }: { account: string; id: string }) {
+    const input: InputOf<typeof api.mail.scheduled.cancel> = {
+      account,
+      id,
+    }
+    await undoSend.run(input)
+    reloadMails()
+    raiseToast(__('Message unsent. It is back in your drafts.'))
+  }
+  const { setUndoAction, retireUndoAction } = useUndo()
+
+  const offerUndoSend = (
+    account: string,
+    submissionId: string,
+    windowMs: number,
+    threadId?: string,
+  ) => {
+    const undoSendNow = () => {
+      toast.dismiss(sentToast)
+      retireUndoAction(undoSendNow)
+      void undoSendSubmit({
+        account,
+        id: submissionId,
+      }).catch(() => {})
+    }
+    setUndoAction(undoSendNow, {
+      outlivesView: true,
+    })
+    setTimeout(() => retireUndoAction(undoSendNow), windowMs)
+
+    const sentToast = raiseToast(
+      __('Message sent'),
+      'success',
+      {
+        label: __('Undo'),
+        onClick: undoSendNow,
+      },
+      windowMs,
+      viewSentAction(threadId),
+    )
+  }
+  const onMailUpdateSuccess = async (
+    result: OutputOf<typeof api.mail.messages.create>,
+    sent: string,
+  ) => {
+    const { id, status, error, thread_id } = result
+    if (id && mail.id && mail.id !== id) formerIds.add(mail.id)
+    if (id) mail.id = id
+    if (error) {
+      const failure = new Error(error)
+      if (!isSending.value) raiseError(failure)
+      else if (sendMode.value === 'undo')
+        toast.error(__('Message not sent'), { description: error })
+      throw failure
+    }
+    updateOriginalMail(sent)
+    if (status === 'Submitted') forgetShownDraft()
+    if (isDiscarding.value) return
+    confirmResult(result)
+    if (status === 'Submitted' && options.showSent) {
+      listOwesReload = false
+      await options.showSent().catch(reloadMails)
+      return
+    }
+    if (!isInThread || status === 'Submitted') reloadMails()
+    else if (status === 'Drafted') {
+      listOwesReload = true
+      if (thread_id && id) {
+        shownInList = { account: scopeAccountId.value, threadId: thread_id }
+        showDraftInList(scopeAccountId.value, thread_id, id, mail.html_body)
+      }
+    }
+  }
+  type SendResult = OutputOf<typeof api.mail.messages.create>
+  type RefusedRecipient = SendResult['refused_recipients'][number]
+  const confirmResult = (result: SendResult) => {
+    const { status, refused_recipients: refused = [] } = result
+    if (isOpen() && status !== 'Submitted') return
+    if (status === 'Drafted' && isSavingDraft.value) raiseToast(__('Draft saved'))
+    if (status !== 'Submitted') return
+    if (!isSentToNobody(refused)) confirmSent(result)
+    for (const recipient of refused)
+      toast.error(__('Not sent to {0}', [recipient.email]), {
+        description: recipient.suppressed ? suppressedExplanation() : recipient.smtp_reply,
+        duration: Infinity,
+      })
+  }
+  const isSentToNobody = (refused: RefusedRecipient[]) => {
+    const refusedEmails = new Set(refused.map((recipient) => recipient.email.toLowerCase()))
+    return (
+      refused.length > 0 &&
+      [...mail.to, ...mail.cc, ...mail.bcc].every((recipient) =>
+        refusedEmails.has(recipient.email.toLowerCase()),
+      )
+    )
+  }
+  const confirmSent = ({ thread_id, submission_id, send_at, undo_send_period }: SendResult) => {
+    if (send_at && submission_id && sendMode.value === 'undo')
+      offerUndoSend(
+        sentAs,
+        submission_id,
+        undoSendWindowMs(undo_send_period),
+        thread_id ?? undefined,
+      )
+    else if (send_at && sendMode.value === 'scheduled')
+      raiseToast(__('Send scheduled'), 'success', {
+        label: __('View'),
+        onClick: () => router.push(`${accountPath()}/outbox`),
+      })
+    else raiseToast(__('Message sent'), 'success', viewSentAction(thread_id))
+  }
+
+  const writes = effectScope(true)
+  const createMail = writes.run(() => useMutation(api.mail.messages.create))!
+  async function createMailSubmit({
+    save_as_draft,
+    send_at,
+    undo_send,
+  }: {
+    save_as_draft: boolean
+    send_at?: string
+    undo_send?: boolean
+  }) {
+    const body = await outgoingBody({ sending: !save_as_draft })
+    const input: InputOf<typeof api.mail.messages.create> = {
+      account: scopeAccountId.value,
+      from_email: mail.from_email,
+      to: mail.to,
+      cc: mail.cc,
+      bcc: mail.bcc,
+      subject: mail.subject,
+      in_reply_to: mail.in_reply_to,
+      in_reply_to_id: mail.in_reply_to_id,
+      forwarded_from_id: mail.forwarded_from_id,
+      ...body,
+      from_name: getIdentity(mail.from_email)?._name ?? '',
+      save_as_draft,
+      send_at,
+      undo_send,
+      remind_at: save_as_draft ? undefined : remindAt.value,
+    }
+    const sent = JSON.stringify(mail)
+    const result = await createMail.run(input)
+    await onMailUpdateSuccess(result, sent)
+  }
+  const updateDraft = writes.run(() => useMutation(api.mail.messages.updateDraft))!
+  async function outgoingBody({ sending }: { sending: boolean }) {
+    let failures = new Map<string, unknown>()
+    if (!options.isUploading?.()) {
+      const uploads = await uploadEmbeddedImages(
+        mail.html_body + mail.quoted_content,
+        uploadEmbeddedImage,
+      )
+      failures = uploads.failures
+      if (uploads.uploaded) {
+        const editor = host()?.editor
+        if (editor) {
+          editor.commands.command(({ tr }) => uploads.inDocument(tr.setMeta('addToHistory', false)))
+        } else mail.html_body = uploads.inHtml(mail.html_body)
+        mail.quoted_content = uploads.inHtml(mail.quoted_content)
+      }
+    }
+    const [unsent] = sending ? embeddedImagesIn(mail.html_body + (mail.quoted_content ?? '')) : []
+    if (unsent) {
+      const image = unsent.name
+        ? `“${unsent.name}”`
+        : __('Image {0} in the message', [unsent.position])
+      const failure = failures.get(unsent.url)
+      throw new UnsentImageError(
+        failure instanceof OversizedImageError
+          ? __('{0} is {1}. Mail can attach files up to {2}. Remove it or use a smaller one.', [
+              image,
+              formatBytes(failure.size),
+              formatBytes(failure.limit),
+            ])
+          : __('{0} did not upload, so the message was not sent. Try again, or remove it.', [
+              image,
+            ]),
+      )
+    }
+    return processInlineImages(mail, { sending })
+  }
+  const uploadEmbeddedImage = async (file: File) => {
+    const limit = user.data?.max_attachment_size
+    if (limit && file.size > limit) throw new OversizedImageError(file.size, limit)
+    return options.uploadInlineImage(file)
+  }
+  async function updateDraftSubmit({
+    submit,
+    send_at,
+    undo_send,
+  }: {
+    submit: boolean
+    send_at?: string
+    undo_send?: boolean
+  }) {
+    const body = await outgoingBody({ sending: submit })
+    const input: InputOf<typeof api.mail.messages.updateDraft> = {
+      account: scopeAccountId.value,
+      id: mail.id,
+      from_email: mail.from_email,
+      to: mail.to,
+      cc: mail.cc,
+      bcc: mail.bcc,
+      subject: mail.subject,
+      ...body,
+      from_name: getIdentity(mail.from_email)?._name ?? '',
+      submit,
+      send_at,
+      undo_send,
+      remind_at: submit ? remindAt.value : undefined,
+    }
+    const sent = JSON.stringify(mail)
+    const result = await updateDraft.run(input)
+    await onMailUpdateSuccess(result, sent)
+  }
+  const isLoading = computed(() => createMail.isPending || updateDraft.isPending)
+
+  const openAttachment = async (blob_id?: string, type?: string, filename?: string) => {
+    if (!blob_id) return
+
+    const mime = type?.split(';')[0].trim().toLowerCase() ?? ''
+    if (!OPENS_IN_TAB.has(mime)) {
+      const url = await getAttachmentUrl(
+        blob_id,
+        'application/octet-stream',
+        scopeAccountId.value,
+      ).catch(() => '')
+      if (url) downloadUrlAsFile(url, filename || 'attachment')
+      return
+    }
+    const tab = window.open('', '_blank')
+    if (!tab) return raiseToast(__('Allow popups to open attachments'), 'error')
+    try {
+      tab.location.href = await getAttachmentUrl(blob_id, mime, scopeAccountId.value)
+    } catch {
+      tab.close()
+    }
+  }
+
+  const attachFile = (
+    doc: { file_name?: string; file_url?: string; file_size?: number },
+    type?: string,
+  ) => {
+    const file: Attachment & { file_name: string; file_size: number } = {
+      filename: doc.file_name ?? '',
+      file_name: doc.file_name ?? '',
+      blob_id: '',
+      type: type ?? '',
+      size: doc.file_size ?? 0,
+      file_size: doc.file_size ?? 0,
+      file_url: doc.file_url ?? null,
+      disposition: 'attachment',
+    }
+    mail.attachments.push(file)
+  }
+
+  const driveDialogs = useDriveDialogs()
+  const attachingFromDrive = ref(0)
+  const attachFromDrive = async () => {
+    const files = await driveDialogs.pickFiles({
+      title: __('Attach from Drive'),
+      action: __('Attach'),
+    })
+    if (!files?.length) return
+    attachingFromDrive.value++
+    try {
+      const attached = await client.mutation(api.mail.attachments.fromDrive, {
+        nodes: files.map(({ name }) => name),
+      })
+      for (const file of attached) attachFile(file)
+    } catch {
+    } finally {
+      attachingFromDrive.value--
+    }
+  }
+  const isUploading = computed(() => !!options.isUploading?.() || attachingFromDrive.value > 0)
+
+  const mentionedRecipients = new Set<string>()
+  const addMentionedRecipient = ({ email, display_name, image }: MentionCandidate) => {
+    if ([...mail.to, ...mail.cc, ...mail.bcc].some((r) => r.email === email)) return
+    mail.to.push({
+      email,
+      display_name,
+      image,
+    })
+    mentionedRecipients.add(email)
+  }
+  const dropUnmentionedRecipients = () => {
+    const editor = host()?.editor
+    if (!editor || !mentionedRecipients.size) return
+    const mentioned = new Set<string>()
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === 'mention' && node.attrs.id) mentioned.add(node.attrs.id)
+    })
+    for (const email of mentionedRecipients) {
+      if (mentioned.has(email)) continue
+      mail.to = mail.to.filter((recipient) => recipient.email !== email)
+      mentionedRecipients.delete(email)
+    }
+  }
+  const editorExtensions = [
+    ...mailEditorKit({
+      image: CustomImageExtension.configure({ uploadFunction: options.uploadInlineImage }),
+    }),
+    QuotedContentExtension,
+    Mention,
+    createMentionSuggestion({
+      account: () => scopeAccountId.value,
+      onSelect: addMentionedRecipient,
+    }),
+  ]
+  const appendEmoji = (emoji: string) => {
+    const editor = host()?.editor
+    editor?.commands.insertContent(emoji)
+    editor?.commands.focus()
+  }
+
+  const editorBody = createEditorBody()
+  const editorContent = computed(() => editorBody.toEditor(mail.html_body))
+  let lastFromEditor = ''
+  const onEditorChange = (value: unknown) => {
+    if (typeof value !== 'string') return
+    lastFromEditor = editorBody.fromEditor(value)
+    mail.html_body = lastFromEditor
+    dropUnmentionedRecipients()
+  }
+  watch(
+    () => mail.html_body,
+    (body) => {
+      if (body === lastFromEditor) return
+      void nextTick(() => {
+        const editor = host()?.editor
+        if (editor) onEditorChange(editor.getHTML())
+      })
+    },
+  )
+  return {
+    mail,
+    scope,
+    scopeAccountId,
+    identities,
+    getIdentity,
+    updateOriginalMail,
+    onOpened,
+    isDraftUpdated,
+    isRecipientsEmpty,
+    moveRecipient,
+    isBodyEmpty,
+    isMailEmpty,
+    isUntouched,
+    isLoading,
+    isSavingDraft,
+    isSaveFailed,
+    isDiscarding,
+    saveDraft,
+    payListDebt,
+    sendMail,
+    isSending,
+    discardMail,
+    onClosed,
+    showScheduleModal,
+    openScheduleModal,
+    scheduleSend,
+    remindAt,
+    setRemindAt,
+    openQuotedContent,
+    openAttachment,
+    attachFile,
+    attachFromDrive,
+    isUploading,
+    editorExtensions,
+    appendEmoji,
+    editorContent,
+    onEditorChange,
+  }
 }

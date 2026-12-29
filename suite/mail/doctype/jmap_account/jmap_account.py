@@ -4,10 +4,16 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint
+from frappe.utils import cint, flt
 
 from suite.mail.doctype.sieve_script.sieve_script import build_automation_sieve, maybe_build_automation_sieve
-from suite.mail.doctype.user_account.user_account import account_apps_cache_key, get_user_jmap_accounts
+from suite.mail.doctype.user_account.user_account import (
+    account_apps_cache_key,
+    get_user_jmap_accounts,
+    hide_outranked_accounts,
+    holds_account,
+    outranked_accounts,
+)
 from suite.mail.jmap import (
     chunked_set,
     format_set_error,
@@ -18,6 +24,7 @@ from suite.mail.jmap import (
     has_cached_mailboxes,
     invalidate_jmap_identities_cache,
     invalidate_jmap_mailboxes_cache,
+    is_provisioning,
 )
 from suite.mail.store import (
     Entity,
@@ -26,6 +33,8 @@ from suite.mail.store import (
     get_data_store,
     rebuild_email_address_index,
 )
+from suite.mail.store.quota import BYTES_PER_MB
+from suite.mail.utils import log_mail_error
 from suite.mail.utils.user import get_account_emails
 from suite.store import destroy_namespace, get_search_base_path
 from suite.utils import execute_with_logging, user_context
@@ -40,6 +49,9 @@ DEFAULT_MAILBOX_RENAMES = {
     "trash": ("Deleted Items", "Trash"),
 }
 
+STANDARD_FOLDER_ROLES = frozenset({"inbox", "sent", "drafts", "archive", "junk", "trash"})
+"""The folders a user sees in a shared account from the day it is shared with them."""
+
 
 class JMAPAccount(Document):
     # begin: auto-generated types
@@ -53,6 +65,7 @@ class JMAPAccount(Document):
         _name: DF.Data
         account_id: DF.Data
         block_remote_images: DF.Check
+        on_block_old_mail: DF.Literal["Ask", "Move to Junk", "Keep"]
         create_contacts_after_email_submit: DF.Check
         default_outgoing_email: DF.Data | None
         destroy_email_after_submit: DF.Check
@@ -61,8 +74,7 @@ class JMAPAccount(Document):
         is_personal: DF.Check
         is_readonly: DF.Check
         keep_forwarded_email_in_thread: DF.Check
-        last_active_sieve_script_id: DF.Data | None
-        on_mark_as_junk: DF.Literal["Junk Sender's Mail", "Ask to Block Sender"]
+        message_cache_quota_mb: DF.Int
     # end: auto-generated types
 
     """Per-account settings shared across every user that has JMAP access to the account.
@@ -82,11 +94,14 @@ class JMAPAccount(Document):
 
         return self.flags.get("user") or frappe.session.user
 
+    def _can_view_cache(self) -> bool:
+        return bool(self.name) and not self.flags.in_delete and has_permission(self, "write")
+
     @property
     def has_cached_jmap_identities(self) -> int:
         """Check if there are cached JMAP identities for the account."""
 
-        if self.flags.in_delete or not self.name:
+        if not self._can_view_cache():
             return 0
 
         return cint(has_cached_identities(self.name))
@@ -95,7 +110,7 @@ class JMAPAccount(Document):
     def has_cached_jmap_mailboxes(self) -> int:
         """Check if there are cached JMAP mailboxes for the account."""
 
-        if self.flags.in_delete or not self.name:
+        if not self._can_view_cache():
             return 0
 
         return cint(has_cached_mailboxes(self.name))
@@ -104,17 +119,35 @@ class JMAPAccount(Document):
     def total_cached_blobs(self) -> int:
         """Get the total number of cached blobs for the account."""
 
+        if not self._can_view_cache():
+            return 0
+
         return get_blob_store(self.name).count()
 
     @property
     def total_cached_mail_messages(self) -> int:
         """Get the total number of cached mail messages for the account."""
 
+        if not self._can_view_cache():
+            return 0
+
         return get_data_store(self.name).count(Entity.EMAIL)
+
+    @property
+    def message_cache_size_mb(self) -> float:
+        """Get the size of the account's cached mail messages in MB."""
+
+        if not self._can_view_cache():
+            return 0.0
+
+        return flt(get_data_store(self.name).get_total_value_size(Entity.EMAIL) / BYTES_PER_MB, 1)
 
     @property
     def total_cached_contact_cards(self) -> int:
         """Get the total number of cached contact cards for the account."""
+
+        if not self._can_view_cache():
+            return 0
 
         return get_data_store(self.name).count(Entity.CONTACT_CARD)
 
@@ -150,6 +183,11 @@ class JMAPAccount(Document):
         if self.has_value_changed("enable_screening"):
             maybe_build_automation_sieve(self.name, activate=self.enable_screening)
 
+    def on_trash(self) -> None:
+        """Delete the account's auto-reply, which links to the account, so the account can go."""
+
+        frappe.db.delete("Vacation Response", {"account": self.name})
+
     def after_delete(self) -> None:
         """Clear all caches related to the account when the settings are deleted."""
 
@@ -160,21 +198,21 @@ class JMAPAccount(Document):
         self.clear_cached_blobs()
         self.clear_search_indexes()
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def clear_cached_jmap_identities(self) -> None:
         """Clear all cached JMAP identities for the current account."""
 
         if self.has_clear_cache_permission():
             invalidate_jmap_identities_cache(self.name)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def clear_cached_jmap_mailboxes(self) -> None:
         """Clear all cached JMAP mailboxes for the current account."""
 
         if self.has_clear_cache_permission():
             invalidate_jmap_mailboxes_cache(self.name)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def clear_cached_blobs(self) -> None:
         """Clear all cached JMAP blobs for the current account."""
 
@@ -183,7 +221,7 @@ class JMAPAccount(Document):
 
         get_blob_store(self.name).delete_all()
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def clear_cached_mail_messages(self) -> None:
         """Clear all cached mail messages for the current account."""
 
@@ -192,7 +230,7 @@ class JMAPAccount(Document):
 
         get_data_store(self.name).delete_all(Entity.EMAIL)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def clear_cached_contact_cards(self) -> None:
         """Clear all cached contact cards for the current account."""
 
@@ -201,7 +239,7 @@ class JMAPAccount(Document):
 
         get_data_store(self.name).delete_all(Entity.CONTACT_CARD)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def clear_search_indexes(self) -> None:
         """Delete all search indexes belonging to the current account.
 
@@ -213,7 +251,7 @@ class JMAPAccount(Document):
 
         destroy_namespace(get_search_base_path(), get_account_namespace(self.name))
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def rebuild_search_index(self) -> None:
         """Rebuild the account's email-address index from its cached messages and contact cards."""
 
@@ -248,8 +286,12 @@ def delete_orphaned_jmap_accounts() -> None:
     """Delete JMAP Accounts that are no longer linked to any user.
 
     JMAP Account settings are shared by account ID across every user with access, so a JMAP
-    Account is only orphaned once the last user's User Account link is gone.
+    Account is only orphaned once the last user's User Account link is gone. The imports into an
+    account go with it. Each account is deleted and committed on its own: one that cannot be
+    deleted is logged and left for the next run.
     """
+
+    from suite.mail import provider_import
 
     linked_accounts = frappe.db.get_all("User Account", distinct=True, pluck="account")
     orphaned_accounts = frappe.db.get_all(
@@ -257,7 +299,13 @@ def delete_orphaned_jmap_accounts() -> None:
     )
 
     for account in orphaned_accounts:
-        frappe.delete_doc("JMAP Account", account, ignore_permissions=True, delete_permanently=True)
+        try:
+            provider_import.forget_account(account)
+            frappe.delete_doc("JMAP Account", account, ignore_permissions=True, delete_permanently=True)
+            frappe.db.commit()
+        except Exception:
+            frappe.db.rollback()
+            frappe.log_error(title=f"Orphaned JMAP Account {account} could not be deleted")
 
 
 def sync_jmap_accounts(user: str, accounts: dict[str, dict]) -> bool:
@@ -280,9 +328,6 @@ def sync_jmap_accounts(user: str, accounts: dict[str, dict]) -> bool:
     if not identifier:
         return False
 
-    # The skip flags only pause hook-triggered builds during the bulk sync below and must not
-    # leak: flags survive the request in long-lived processes (workers, tests), where a leaked
-    # flag would silently no-op every later automation sieve rebuild.
     previous_sieve_flag = frappe.flags.get("skip_automation_sieve_build")
     previous_archive_flag = frappe.flags.get("skip_archive_mailbox_creation")
 
@@ -291,23 +336,43 @@ def sync_jmap_accounts(user: str, accounts: dict[str, dict]) -> bool:
         frappe.flags.skip_archive_mailbox_creation = True
 
         new_accounts = _ensure_jmap_account_docs(user, accounts)
-        _sync_user_accounts(user, set(accounts.keys()))
+        linked_accounts = _sync_user_accounts(user, set(accounts.keys()))
 
-        # Reached over JMAP as ``user``, not as whoever triggered the save: these accounts are only
-        # ever linked to ``user``, so an admin setting up a member's account (or any other user
-        # saving someone else's settings) would otherwise resolve the account to nobody and fail
-        # with "JMAP account <id> does not belong to the user <admin>".
         with user_context(user):
-            for account in new_accounts:
+            for account in _accounts_to_set_up(user, accounts, new_accounts):
                 create_archive_mailbox(account)
                 rename_default_mailboxes(account)
-                build_automation_sieve(account, activate=True)
+                build_automation_sieve(
+                    account,
+                    activate=True,
+                    raise_exception=is_provisioning(user) and accounts[account]["isPersonal"],
+                )
+            for account in linked_accounts:
+                if not accounts[account]["isPersonal"]:
+                    subscribe_standard_folders(account)
     finally:
         frappe.flags.skip_automation_sieve_build = previous_sieve_flag
         frappe.flags.skip_archive_mailbox_creation = previous_archive_flag
         release_lock(lockname, identifier)
 
     return True
+
+
+def _accounts_to_set_up(user: str, accounts: dict[str, dict], new_accounts: list[str]) -> list[str]:
+    """The accounts whose folders and filters this sync sets up: those it just inserted and, during
+    account setup, the user's own, whose document a failed attempt may have left with the setup
+    undone. Every step looks at what the account already has, so repeating one is safe.
+
+    A disabled user's setup reaches their own account and nothing else (§4.3)."""
+
+    if not is_provisioning(user):
+        return new_accounts
+
+    own = [account for account, details in accounts.items() if details["isPersonal"]]
+    if not frappe.get_cached_value("User", user, "enabled"):
+        return own
+
+    return list(dict.fromkeys(new_accounts + own))
 
 
 def _ensure_jmap_account_docs(user: str, accounts: dict[str, dict]) -> list[str]:
@@ -327,11 +392,8 @@ def _ensure_jmap_account_docs(user: str, accounts: dict[str, dict]) -> list[str]
         doc.is_personal = details["isPersonal"]
         doc.is_readonly = details["isReadOnly"]
 
-        # Screening is opt-in for shared/team accounts, but on by default for personal
-        # ones. Account owners can still toggle it manually afterwards.
         doc.enable_screening = doc.is_personal
 
-        # Carry the user so after_insert / validate can reach JMAP for this account.
         doc.flags.user = user
 
         doc.flags.ignore_links = True
@@ -346,8 +408,9 @@ def _ensure_jmap_account_docs(user: str, accounts: dict[str, dict]) -> list[str]
     return new_accounts
 
 
-def _sync_user_accounts(user: str, account_ids: set[str]) -> None:
-    """Reconcile the user's User Account links with the given set of account IDs.
+def _sync_user_accounts(user: str, account_ids: set[str]) -> list[str]:
+    """Reconcile the user's User Account links with the given set of account IDs. Returns the
+    accounts this call linked.
 
     Guards against duplicate (user, account) links at two levels alongside the DB unique index:
     pre-existing duplicates are collapsed to a single row, and inserts tolerate the index
@@ -367,6 +430,7 @@ def _sync_user_accounts(user: str, account_ids: set[str]) -> None:
     accounts_to_add = account_ids - existing_account_ids
     accounts_to_remove = existing_account_ids - account_ids
 
+    linked = []
     if accounts_to_add:
         user_settings = frappe.get_doc("User Settings", {"user": user})
         for account_id in accounts_to_add:
@@ -378,15 +442,17 @@ def _sync_user_accounts(user: str, account_ids: set[str]) -> None:
                 doc.insert(ignore_permissions=True)
             except frappe.UniqueValidationError:
                 continue
+            linked.append(account_id)
 
     names_to_remove = duplicate_names + [user_account_map[account] for account in accounts_to_remove]
     if names_to_remove:
         frappe.db.delete("User Account", {"name": ["in", names_to_remove]})
 
     if accounts_to_add or accounts_to_remove:
-        # What each app lists is worked out from the accounts; a new or lost one changes it.
         frappe.cache.delete_value(account_apps_cache_key(user))
         frappe.cache.delete_value(f"calendar|shared_calendars|{user}")
+
+    return linked
 
 
 def maybe_create_archive_mailbox(account: str) -> None:
@@ -408,6 +474,43 @@ def create_archive_mailbox(account: str) -> None:
         with_context=False,
         module="Mail",
     )
+
+
+def subscribe_standard_folders(account: str) -> None:
+    """Subscribe the session user to the account's standard folders.
+
+    Subscription is per user (RFC 8621 §2), and a shared account's folders start unsubscribed
+    for each user it is shared with, so other mail apps hide them. Run when the account is
+    linked to the user, and only then, so a folder they hide later stays hidden.
+    """
+
+    execute_with_logging(
+        lambda: _subscribe_standard_folders(account),
+        title=_("Folder Subscription Error"),
+        with_context=False,
+        module="Mail",
+    )
+
+
+def _subscribe_standard_folders(account: str) -> None:
+    client = get_account_client(account)
+    with client.batch() as b:
+        h = b.mail.mailbox.get(properties=["role", "isSubscribed"])
+
+    updates = {
+        mailbox["id"]: {"isSubscribed": True}
+        for mailbox in (m.to_wire() for m in h.result.items)
+        if (mailbox.get("role") or "").lower() in STANDARD_FOLDER_ROLES and not mailbox.get("isSubscribed")
+    }
+    if not updates:
+        return
+
+    with client.batch() as b:
+        h = b.mail.mailbox.set(update=updates)
+
+    invalidate_jmap_mailboxes_cache(account)
+    if failed := h.result.not_updated:
+        log_mail_error(_("Folder Subscription Error"), str(failed))
 
 
 def rename_default_mailboxes(account: str) -> int:
@@ -457,10 +560,10 @@ def _rename_default_mailboxes(account: str) -> int:
 
 def get_permission_query_condition(user: str | None = None) -> str | None:
     user = user or frappe.session.user
-    if is_system_manager(user) or is_suite_admin(user):
-        return ""
-
     accounts = get_user_jmap_accounts(user)
+    if is_system_manager(user) or is_suite_admin(user):
+        return hide_outranked_accounts(user, "`tabJMAP Account`.name", keep=accounts)
+
     if not accounts:
         return "1=0"
 
@@ -473,11 +576,10 @@ def has_permission(doc: Document, ptype: str, user: str | None = None) -> bool:
 
     user = user or frappe.session.user
 
-    if is_system_manager(user) or is_suite_admin(user):
+    if (is_system_manager(user) or is_suite_admin(user)) and doc.name not in outranked_accounts(user):
         return True
 
-    accounts = get_user_jmap_accounts(user)
-    if not accounts:
-        return False
+    if ptype in {"read", "select"}:
+        return doc.name in get_user_jmap_accounts(user)
 
-    return doc.name in accounts
+    return holds_account(doc.name, user)

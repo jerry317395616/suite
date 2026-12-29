@@ -6,10 +6,11 @@ import base64
 import frappe
 from frappe import _
 from frappe.model.document import Document
+from frappe.utils import cint
 from jmap.push import PushKeyPair
 
-from suite.mail.directory import get_active_domain_names
-from suite.suite_core.utils import is_suite_cloud_configured
+from suite.mail import mailroom
+from suite.suite_core.utils import has_suite_cloud_config
 
 
 class MailSettings(Document):
@@ -25,18 +26,16 @@ class MailSettings(Document):
             MailClientConfiguration,
         )
 
-        allow_signup: DF.Check
         custom_event_invites: DF.Check
         default_gravatar: DF.Literal[
             "404", "mp", "identicon", "monsterid", "wavatar", "retro", "robohash", "blank"
         ]
+        enable_email_classification: DF.Check
         enable_gravatar: DF.Check
         enable_jmap_push_encryption: DF.Check
         exchange_export_batch_size: DF.Int
         exchange_export_timeout: DF.Int
-        exchange_import_timeout: DF.Int
         exchange_max_export: DF.Int
-        exchange_max_import: DF.Int
         expand_mailing_list_participants: DF.Check
         jmap_push_auth: DF.Password | None
         jmap_push_p256dh: DF.Data | None
@@ -45,6 +44,10 @@ class MailSettings(Document):
         log_level: DF.Literal["ERROR", "WARNING", "INFO", "DEBUG"]
         log_max_file_size_mb: DF.Int
         mail_client_configurations: DF.Table[MailClientConfiguration]
+        mail_connection_source: DF.Data | None
+        mail_tenant: DF.Data | None
+        mail_tenant_secret: DF.Password | None
+        mailroom_url: DF.Data | None
         max_email_sync: DF.Int
         max_mailing_list_participants: DF.Int
         max_message_payload_size_mb: DF.Int
@@ -52,11 +55,12 @@ class MailSettings(Document):
         process_pending_emails_batch_size: DF.Int
         process_pending_emails_max_batch_size: DF.Int
         process_pending_emails_timeout: DF.Int
+        provider_import_read_threads: DF.Int
+        provider_import_write_threads: DF.Int
         scan_message_timeout: DF.Int
         server_url: DF.Data | None
         show_calendar_client_config: DF.Check
         show_mail_client_config: DF.Check
-        signup_domains: DF.SmallText | None
         spamd_host: DF.Data | None
         spamd_hybrid_scanning_threshold: DF.Float
         spamd_port: DF.Int
@@ -64,55 +68,42 @@ class MailSettings(Document):
         verify_ssl: DF.Check
     # end: auto-generated types
 
+    def onload(self) -> None:
+        """The form locks the Mailroom connection on a site that Suite Cloud connects."""
+
+        self.set_onload("has_suite_cloud_config", has_suite_cloud_config())
+
     def validate(self) -> None:
         if not frappe.flags.in_migrate:
+            self.validate_provider_import_threads()
             self.validate_jmap_push_subscription_keys()
-            self.validate_signup()
+            mailroom.prepare_settings(self)
 
     def on_update(self) -> None:
         self.clear_cache()
         frappe.clear_document_cache(self.doctype)
-        if self.has_value_changed("server_url"):
-            # Mail and Calendar are offered on a site with a JMAP server, so the launcher's answer changes.
+        if any(
+            self.has_value_changed(field) for field in ("server_url", "mail_tenant", "mail_connection_source")
+        ):
             from suite.api.account import forget_logged_in_users
 
             forget_logged_in_users()
+        if self.has_value_changed("enable_email_classification"):
+            self.rebuild_automation_sieves()
 
-    def validate_signup(self) -> None:
-        """Validates the Signup."""
+    def rebuild_automation_sieves(self) -> None:
+        """Rebuild every account's automation Sieve script, which marks mail with its category as it
+        is delivered only while mail is classified. Mail delivered before this is not touched."""
 
-        if not self.allow_signup:
-            self.signup_domains = ""
-            return
+        from suite.mail.doctype.sieve_script.sieve_script import enqueue_automation_sieve_rebuilds
 
-        # Only a change to the signup fields is checked against Suite Cloud: the client would
-        # otherwise use the credentials from before this save, refusing the save that fixes them.
-        if not (self.has_value_changed("allow_signup") or self.has_value_changed("signup_domains")):
-            return
+        accounts = frappe.get_all("JMAP Account", pluck="name")
+        enqueue_automation_sieve_rebuilds(accounts, job_id_prefix="rebuild-category-sieves")
 
-        is_suite_cloud_configured(raise_exception=True)  # the domains are Suite Cloud's to tell
-
-        if not self.signup_domains:
-            frappe.throw(_("Please add at least one Signup Domain."))
-
-        signup_domains = self.signup_domains.split("\n")
-
-        if not signup_domains:
-            frappe.throw(_("Invalid Signup Domains format. Please provide one domain per line."))
-
-        # Accounts can only be created on active domains, so signup is offered on those alone.
-        site_domains = set(get_active_domain_names())
-        valid_signup_domains = []
-        for domain in signup_domains:
-            domain = domain.strip().lower()
-            if domain:
-                if domain not in site_domains:
-                    frappe.throw(
-                        _("Domain {0} is not an active mail domain of this site.").format(frappe.bold(domain))
-                    )
-                valid_signup_domains.append(domain)
-
-        self.signup_domains = "\n".join(valid_signup_domains)
+    def validate_provider_import_threads(self) -> None:
+        for field in ("provider_import_read_threads", "provider_import_write_threads"):
+            if cint(self.get(field)) < 1:
+                frappe.throw(_("{0} must be at least 1.").format(_(self.meta.get_label(field))))
 
     def validate_jmap_push_subscription_keys(self) -> None:
         """Validates site-level JMAP push subscription encryption keys."""
@@ -144,16 +135,15 @@ class MailSettings(Document):
         try:
             pair = PushKeyPair(private_key, auth)
             public_key = _unbase64(p256dh)
-        except ValueError as e:  # binascii.Error included
+        except ValueError as e:
             frappe.throw(_("Invalid JMAP Push Subscription keys: {0}").format(e))
 
-        # Either half may have been stored with base64 padding; compare the key bytes.
         if _unbase64(pair.keys.p256dh) != public_key:
             frappe.throw(
                 _("The JMAP Push Subscription Private Key does not correspond to the P256DH public key.")
             )
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def generate_jmap_push_keys(self) -> None:
         """Generates new JMAP push subscription encryption keys and saves them."""
 
@@ -183,10 +173,3 @@ def _unbase64(text: str) -> bytes:
     """URL-safe base64 to bytes, whether or not the text kept its padding."""
 
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-
-
-def get_signup_domains() -> list:
-    """Returns the signup domains."""
-
-    settings = frappe.get_cached_doc("Mail Settings")
-    return settings.signup_domains.split("\n") if settings.signup_domains else []

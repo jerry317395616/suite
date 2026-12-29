@@ -4,8 +4,10 @@
 from unittest.mock import patch
 
 import frappe
+import requests
 from frappe.tests import IntegrationTestCase
 
+from suite import mail
 from suite.api.account import forget_logged_in_users, get_logged_in_user
 from suite.calendar.doctype.calendar_event.mailing_lists import expand_mailing_list_participants
 from suite.mail.api import admin
@@ -20,22 +22,20 @@ SUITE_CLOUD = {
     "suite_cloud_tenant": "key",
     "suite_cloud_secret": "secret",
 }
-NO_SUITE_CLOUD = {"suite_cloud_url": "", "suite_cloud_tenant": "", "suite_cloud_secret": ""}
+NO_SUITE_CLOUD = dict.fromkeys(SUITE_CLOUD)
 
 
 class SiteConnectionTestCase(IntegrationTestCase):
     """A site whose JMAP server and Suite Cloud are configured, or not, independently of each other."""
 
     def connect(self, jmap: bool, suite_cloud: bool) -> None:
+        self.enterContext(patch("requests.Session.request", side_effect=requests.ConnectionError))
         self.enterContext(self.change_settings("Mail Settings", server_url=JMAP_URL if jmap else ""))
-        self.enterContext(
-            self.change_settings("Suite Settings", **(SUITE_CLOUD if suite_cloud else NO_SUITE_CLOUD))
-        )
-        # Neither may leak in from the site config of whoever runs the tests.
-        self.enterContext(patch.dict(frappe.local.conf, {"mail": {}, **{key: None for key in SUITE_CLOUD}}))
+        config = SUITE_CLOUD if suite_cloud else NO_SUITE_CLOUD
+        self.enterContext(patch.dict(frappe.local.conf, {"mail": {}, **config}))
         frappe.local.request_cache.clear()
         self.addCleanup(frappe.local.request_cache.clear)
-        forget_logged_in_users()  # kept for an hour otherwise, across tests too
+        forget_logged_in_users()
         self.addCleanup(forget_logged_in_users)
 
 
@@ -65,15 +65,49 @@ class TestMailAndCalendarNeedOnlyTheJmapServer(SiteConnectionTestCase):
             self.assertFalse(get_logged_in_user()["is_jmap_configured"])
             self.assertFalse(get_user_info()["is_jmap_configured"])
 
+    def test_a_user_reads_mail_through_their_own_or_a_shared_account(self) -> None:
+        user = frappe.generate_hash()
+        self.connect(jmap=True, suite_cloud=False)
+        self.assertFalse(mail.can_read_mail(user))
+        with patch("suite.mail.utils.user.is_jmap_configured", return_value=True):
+            self.assertTrue(mail.can_read_mail(user))
+
+        frappe.get_doc({"doctype": "User Account", "name": user, "account": "team", "user": user}).db_insert()
+        frappe.local.request_cache.clear()
+        self.assertTrue(mail.can_read_mail(user))
+
     def test_the_launcher_follows_a_change_of_the_jmap_url_at_once(self) -> None:
         frappe.set_user("Administrator")
         with patch("suite.mail.utils.user.is_jmap_configured", return_value=True):
             self.connect(jmap=False, suite_cloud=False)
-            self.assertFalse(get_logged_in_user()["is_jmap_configured"])  # and now remembered
+            self.assertFalse(get_logged_in_user()["is_jmap_configured"])
 
             with self.change_settings("Mail Settings", server_url=JMAP_URL):
                 frappe.local.request_cache.clear()
                 self.assertTrue(get_logged_in_user()["is_jmap_configured"])
+
+    def test_the_account_says_the_site_has_a_mail_directory_through_suite_cloud(self) -> None:
+        frappe.set_user("Administrator")
+        self.connect(jmap=True, suite_cloud=True)
+        self.assertTrue(get_logged_in_user()["is_mail_directory_configured"])
+
+    def test_the_account_follows_a_new_mailroom_connection_at_once(self) -> None:
+        frappe.set_user("Administrator")
+        self.connect(jmap=True, suite_cloud=False)
+        self.assertFalse(get_logged_in_user()["is_mail_directory_configured"])
+
+        server_url = frappe.db.get_single_value("Mail Settings", "server_url")
+        with (
+            patch("suite.mail.mailroom._prepare_direct", return_value=server_url),
+            self.change_settings(
+                "Mail Settings",
+                mailroom_url="https://mailroom.example.test",
+                mail_tenant="acme",
+                mail_connection_source="Mail Settings",
+            ),
+        ):
+            frappe.local.request_cache.clear()
+            self.assertTrue(get_logged_in_user()["is_mail_directory_configured"])
 
     def test_calendar_connection_details_do_not_wait_for_suite_cloud(self) -> None:
         self.connect(jmap=True, suite_cloud=False)
@@ -98,12 +132,12 @@ class TestMailAndCalendarNeedOnlyTheJmapServer(SiteConnectionTestCase):
         log_mail_error.assert_not_called()
 
 
-class TestAdminDashboardNeedsSuiteCloud(SiteConnectionTestCase):
-    def test_an_admin_is_refused_while_the_site_has_no_suite_cloud(self) -> None:
+class TestAdminDashboardNeedsAMailDirectory(SiteConnectionTestCase):
+    def test_an_admin_is_refused_while_the_site_has_no_mail_directory(self) -> None:
         self.connect(jmap=True, suite_cloud=False)
         frappe.set_user("Administrator")
-        self.assertRaisesRegex(frappe.ValidationError, "Suite Cloud is not configured", admin.get_members)
-        self.assertRaisesRegex(frappe.ValidationError, "Suite Cloud is not configured", admin.get_overview)
+        self.assertRaisesRegex(frappe.ValidationError, "no mail directory", admin.get_members)
+        self.assertRaisesRegex(frappe.ValidationError, "no mail directory", admin.get_overview)
 
     def test_someone_who_is_no_admin_learns_nothing_about_the_connection(self) -> None:
         self.connect(jmap=True, suite_cloud=False)
@@ -121,10 +155,7 @@ class TestAdminDashboardNeedsSuiteCloud(SiteConnectionTestCase):
         with fake_suite_cloud() as fake:
             fake.domains__create_domain("acme.test", description="Acme")
             fake.domains["acme.test"]["is_verified"] = 1
-            self.assertRaisesRegex(
-                frappe.ValidationError,
-                "JMAP server is not configured",
-                admin.add_member,
+            result = admin.add_member(
                 "heidi",
                 "acme.test",
                 is_admin=False,
@@ -133,23 +164,23 @@ class TestAdminDashboardNeedsSuiteCloud(SiteConnectionTestCase):
                 first_name="Heidi",
                 password="a-strong-password-9",
             )
-            # Refused before Suite Cloud was asked: nothing to create, nothing to clean up.
+            self.assertEqual((result["success"], result["status"]), (False, "Setup failed"))
             self.assertNotIn("heidi@acme.test", fake.accounts)
             self.assertEqual([c for c in fake.calls if c[0] == "mail.accounts.create_account"], [])
 
-    def test_nobody_is_invited_on_a_site_without_suite_cloud(self) -> None:
+    def test_nobody_is_invited_on_a_site_without_a_mail_directory(self) -> None:
         self.connect(jmap=True, suite_cloud=False)
         request = frappe.new_doc("Mail Account Request")
         request.account = "ivan@acme.test"
         request.backup_email = "ivan@backup.test"
-        self.assertRaisesRegex(frappe.ValidationError, "Suite Cloud is not configured", request.insert)
+        self.assertRaisesRegex(frappe.ValidationError, "no mail directory", request.insert)
 
     def test_the_interface_is_told_whether_to_offer_the_dashboard(self) -> None:
         frappe.set_user("Administrator")
         self.connect(jmap=True, suite_cloud=False)
-        self.assertFalse(get_user_info()["is_suite_cloud_configured"])
+        self.assertFalse(get_user_info()["has_mail_directory"])
 
     def test_the_interface_offers_the_dashboard_once_connected(self) -> None:
         frappe.set_user("Administrator")
         self.connect(jmap=True, suite_cloud=True)
-        self.assertTrue(get_user_info()["is_suite_cloud_configured"])
+        self.assertTrue(get_user_info()["has_mail_directory"])

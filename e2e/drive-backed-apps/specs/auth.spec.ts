@@ -7,5 +7,5 @@ test("private Drive and Writer routes require authentication", async ({
 	await expect(guestPage).toHaveURL(/\/login\?redirect-to=.*drive/);
 
 	await guestPage.goto("/writer");
-	await expect(guestPage).toHaveURL(/\/login\?redirect-to=.*writer/);
+	await expect(guestPage).toHaveURL(/\/login\?redirect-to=.*drive.*document/);
 });

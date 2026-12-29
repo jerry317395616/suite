@@ -6,18 +6,25 @@ because the E2E workflows require MariaDB and Redis service containers.
 
 ## Security boundary
 
-- Both scale sets are scoped to `frappe/suite` and start at zero. Meet permits
-  three 6-CPU jobs; Drive permits two 2-CPU jobs.
-- Self-hosted E2E jobs run only for pushes, schedules, manual dispatches, and
-  `pull_request_target` events whose head repository is `frappe/suite`.
-  Fork pull requests run on GitHub-hosted runners instead; fork code
-  never reaches these scale sets.
-- The Yarn Classic cache is baked into the runner image. Each runner receives a
-  private writable copy-on-write view, so cache misses and dependency changes
-  remain pod-local and are discarded with the runner.
-- Python, Node, Yarn, and `frappe-bench` are baked into the runner image. Jobs
-  still initialize a fresh framework Bench, install the checked-out Suite
-  commit, and create a fresh site in their private container layer.
+- Both scale sets are scoped to `frappe/suite` and start at zero on the
+  32-logical-CPU / 125 GiB AX102 host (16 physical cores / 32 threads). Meet
+  permits three 10-CPU-limit jobs (3-CPU request); Drive permits eight
+  10-CPU-limit jobs (2-CPU request), keeping total max CPU requests at
+  27.75 / 32 logical CPUs (`4`-CPU `dind` limit and `2Gi` memory-backed
+  `/dev/shm` per pod).
+- Self-hosted ARC jobs run only for pushes, schedules, manual dispatches, and
+  same-repository pull requests (`head.repo.full_name == github.repository`).
+  Fork pull requests run on GitHub-hosted runners instead; fork code never
+  reaches these scale sets.
+- The Yarn Classic cache for `e2e/` is baked into the runner
+  image. Each runner receives a private writable copy-on-write view, so cache
+  misses and dependency changes remain pod-local and are discarded with the
+  runner. The root workspace uses pnpm, and jobs install it from
+  `pnpm-lock.yaml` on each run.
+- Python, Node, Yarn, `frappe-bench`, and a pre-initialized Pilot framework
+  bench (Frappe + Python dependencies, without Suite) are baked into the runner
+  image. Jobs still install the checked-out Suite commit and create or restore
+  their site in their private container layer.
 - Runner pods receive no Kubernetes API token and have no inbound network access.
 - Egress permits DNS and public SSH/HTTP/HTTPS, but excludes private, loopback,
   carrier-grade NAT, link-local, and multicast IPv4 ranges.
@@ -33,7 +40,7 @@ because the E2E workflows require MariaDB and Redis service containers.
 | --- | --- |
 | k3s | `v1.36.3+k3s1` |
 | ARC charts | `0.14.2` |
-| Actions Runner | `2.336.0` |
+| Actions Runner | `2.338.2` |
 | Python | `3.14.7` |
 | Node | `24.12.0` |
 | Yarn | `1.22.22` |
@@ -65,7 +72,7 @@ sudo shred -u /root/github-app.private-key.pem
 ## Build the runner image
 
 Run the `Build ARC Runner Image` workflow once from the protected default branch.
-It publishes `ghcr.io/frappe/suite-actions-runner:2.336.0`. Set the resulting GHCR
+It publishes `ghcr.io/frappe/suite-actions-runner:2.338.2`. Set the resulting GHCR
 package visibility to public so the cluster can pull it without registry
 credentials.
 
@@ -107,7 +114,7 @@ sudo KUBECONFIG=/etc/rancher/k3s/k3s.yaml helm upgrade suite-e2e-drive \
 ```
 
 Restore the runner limits with the bootstrap script. The split reserves two Drive
-slots while all three Meet shards run concurrently.
+slots while three Meet runs proceed concurrently.
 
 When migrating from the legacy `suite-e2e` scale set, run the bootstrap script
 before merging the workflow label changes. After no queued or running job uses
@@ -119,10 +126,10 @@ sudo KUBECONFIG=/etc/rancher/k3s/k3s.yaml helm uninstall suite-e2e \
 ```
 
 The Yarn Classic cache is baked into the runner image at `/var/cache/yarn`.
-Python, Node, Yarn, and `frappe-bench` are also baked in. Rebuild the image to
-update those tools or the dependency seed. Framework benches, Suite installs,
-sites, dependency install trees, and build output remain pod-local and are
-discarded with every runner.
+Python, Node, Yarn, `frappe-bench`, and the initialized Pilot framework bench
+(Frappe + Python dependencies) are also baked in. Rebuild the image to update
+those tools, Frappe, or the dependency seed. Suite installs, sites, and build
+output remain pod-local and are discarded with every runner.
 
 After migrating from the host cache, drain the scale set and remove the unused
 ConfigMap and cache directory:

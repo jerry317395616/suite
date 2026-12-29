@@ -10,7 +10,6 @@ from frappe.utils import cint
 class RateLimit(Document):
     def validate(self) -> None:
         self.validate_method_path()
-        self.validate_key_or_ip_based()
         self.validate_value()
         self.validate_methods()
         self.validate_allowed_and_blocked_ips()
@@ -35,12 +34,6 @@ class RateLimit(Document):
                 )
             )
 
-    def validate_key_or_ip_based(self) -> None:
-        """Validate key_ or IP based"""
-
-        if not self.key_ and not self.ip_based:
-            frappe.throw(_("Either key or IP flag is required."))
-
     def validate_value(self) -> None:
         """Validate that a value-scoped limit also defines a key to read it from"""
 
@@ -62,16 +55,29 @@ class RateLimit(Document):
     def validate_allowed_and_blocked_ips(self) -> None:
         """Validate allowed and blocked IPs"""
 
-        allowed_and_blocked_ips = []
+        from suite.utils.rate_limiter import _normalize_network
+
+        seen_networks = set()
         for ip_type in ["allowed_ips", "blocked_ips"]:
             ips = []
+            field_networks = set()
             if getattr(self, ip_type):
-                for ip in getattr(self, ip_type).split("\n"):
-                    if ip and ip not in ips:
-                        if ip in allowed_and_blocked_ips:
-                            frappe.throw(_("{0} cannot be both allowed and blocked.").format(frappe.bold(ip)))
-                        ips.append(ip)
-                        allowed_and_blocked_ips.append(ip)
+                for raw_ip in getattr(self, ip_type).split("\n"):
+                    ip = raw_ip.strip()
+                    if not ip:
+                        continue
+                    network = _normalize_network(ip)
+                    if network is None:
+                        frappe.throw(
+                            _("{0} is not a valid IP address or CIDR range.").format(frappe.bold(ip))
+                        )
+                    if network in field_networks:
+                        continue
+                    if network in seen_networks:
+                        frappe.throw(_("{0} cannot be both allowed and blocked.").format(frappe.bold(ip)))
+                    ips.append(ip)
+                    field_networks.add(network)
+                    seen_networks.add(network)
             setattr(self, ip_type, "\n".join(ips))
 
     def clear_cache(self) -> None:
@@ -90,7 +96,19 @@ def create_rate_limit(
     methods: str = "ALL",
     ignore_in_developer_mode: bool = True,
 ) -> RateLimit:
-    """Create a Rate Limit document"""
+    """Create a Rate Limit document, or return the one that already holds the same limit."""
+
+    if existing := frappe.db.get_value(
+        "Rate Limit",
+        {
+            "method_path": method_path,
+            "key_": key or ["is", "not set"],
+            "value": value or ["is", "not set"],
+            "ip_based": cint(ip_based),
+            "seconds": seconds,
+        },
+    ):
+        return frappe.get_doc("Rate Limit", existing)
 
     doc = frappe.new_doc("Rate Limit")
     doc.enabled = 1
@@ -103,6 +121,7 @@ def create_rate_limit(
     doc.seconds = seconds
     doc.ip_based = cint(ip_based)
     doc.insert(ignore_permissions=True)
+    return doc
 
 
 def get_rate_limits(method_path: str) -> list:

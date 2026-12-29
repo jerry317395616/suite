@@ -1,56 +1,59 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "ignore": [
-    "frappe-ui/**"
-  ],
-  "tags": [
-    "-lintignore"
-  ],
+  "ignore": ["frappe-ui/**", "flock/**"],
+  "ignoreIssues": {
+    "e2e/meet/network/run.mjs": ["unlisted"]
+  },
+  "tags": ["-lintignore"],
   "workspaces": {
     ".": {
-      "entry": ["realtime/handlers.js", "suite/public/js/ff_integration.bundle.js", "suite/public/js/file.js"],
-      "project": ["realtime/**/*.js", "suite/public/js/**/*.{js,ts,vue}", "suite/meet/type-policy/**/*.mjs"],
-      "github-actions": false
-    },
-    "frontend": {
       "entry": [
-        "recorder/main.ts",
-        "recorder/frappeUi.ts",
-        "src/apps/mail/sw.ts",
-        "src/apps/sheets/engine/difftest/compare-engines.js",
-        "src/apps/sheets/engine/difftest/run.js",
-        "scripts/generate-pwa-assets.mjs"
+        "realtime/handlers.js",
+        "suite/public/js/ff_integration.bundle.js",
+        "suite/public/js/file.js",
+        "frontend/src/apps/mail/sw.ts",
+        "frontend/src/apps/writer/collab/checker-entry.ts",
+        "frontend/src/apps/sheets/collab/checker-entry.ts",
+        "frontend/src/apps/sheets/collab/converter-entry.ts",
+        "frontend/src/apps/draw/collab/checker-entry.ts",
+        "frontend/src/apps/draw/collab/converter-entry.ts",
+        "frontend/src/apps/sheets/engine/difftest/compare-engines.js",
+        "frontend/src/apps/sheets/engine/difftest/run.js",
+        "scripts/generate-brand-assets.mjs"
       ],
-      "project": ["src/**/*.{js,ts,tsx,vue}", "recorder/**/*.{js,ts,tsx,vue}", "scripts/**/*.{js,mjs,cjs,ts}", "*.{js,mjs,cjs,ts}"],
+      "project": [
+        "realtime/**/*.js",
+        "suite/public/js/**/*.{js,ts,vue}",
+        "suite/meet/type-policy/**/*.mjs",
+        "frontend/src/**/*.{js,ts,tsx,vue}",
+        "scripts/**/*.{js,mjs,cjs,ts}",
+        "*.{js,mjs,cjs,ts}"
+      ],
       "ignoreDependencies": ["@workadventure/noise-suppression", "@noble/hashes", "hyperformula"],
-      "ignoreUnresolved": ["~icons/lucide/*", "unplugin-icons/types/vue"]
+      "ignoreUnresolved": ["~icons/lucide/*", "unplugin-icons/types/vue"],
+      "github-actions": false
     },
     "e2e": {
       "entry": [
         "drive-backed-apps/global-setup.ts",
         "drive-backed-apps/global-teardown.ts",
         "meet/global-setup.ts",
-        "meet/load/client.ts",
-        "meet/load/*.test.mjs"
+        "unified-frontend/global-setup.ts",
+        "ui-states/**/*.ts"
       ],
       "project": [
         "shared/**/*.ts",
         "drive-backed-apps/**/*.ts",
-        "meet/**/*.{ts,mjs}"
+        "meet/**/*.{ts,mjs}",
+        "unified-frontend/**/*.ts"
       ],
-      "playwright": {"config": ["{drive-backed-apps,meet}/playwright.config.ts"]}
-    },
-    "suite/meet/sfu-server": {
-      "entry": ["src/server/RecordingGrantPersistenceFile.ts"],
-      "project": ["src/**/*.ts", "scripts/**/*.js"],
-      "ignoreBinaries": ["ffmpeg"]
-    },
-    "suite/meet/recorder-server": {
-      "entry": ["src/integration/*.integration.ts"],
-      "project": ["src/**/*.ts"]
-    },
-    "suite/sheets/collab-server": {
-      "project": ["*.js", "test/**/*.js"]
+      "playwright": {
+        "config": [
+          "{drive-backed-apps,meet}/playwright.config.ts",
+          "unified-frontend/{shell,files}/playwright.config.ts"
+        ]
+      },
+      "ignoreBinaries": ["mariadb", "mariadb-dump"]
     }
   }
 }

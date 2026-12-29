@@ -3,10 +3,12 @@
 
 import json
 import re
+from collections.abc import Callable
 from contextlib import suppress
+from datetime import datetime
 from email.utils import formataddr
 from functools import cached_property
-from typing import Literal
+from typing import Any, Literal, TypedDict
 from urllib.parse import quote
 from uuid import uuid7
 
@@ -21,11 +23,19 @@ from frappe.utils import (
     random_string,
     time_diff_in_seconds,
 )
+from jmap import MethodError
 
+from suite.mail import classification
 from suite.mail.doctype.mail_queue.mail_queue import MailQueue
-from suite.mail.doctype.sieve_script.sieve_script import SCREENER_MAILBOX_NAME
-from suite.mail.doctype.user_account.user_account import get_user_for_jmap_account
+from suite.mail.doctype.sieve_script.sieve_script import UNSCREENED_KEYWORD
+from suite.mail.doctype.user_account.user_account import (
+    get_account_users,
+    get_user_for_jmap_account,
+    holds_account,
+)
 from suite.mail.jmap import (
+    SetResult,
+    SuiteJMAPClient,
     account_view,
     chunked_get,
     chunked_set,
@@ -37,6 +47,8 @@ from suite.mail.jmap import (
     get_mailbox_id_by_role,
     omit_none,
 )
+from suite.mail.notification_pictures import notification_icon
+from suite.mail.pins import pin_keyword, takes_pins
 from suite.mail.store import (
     Entity,
     get_blob_store,
@@ -44,16 +56,18 @@ from suite.mail.store import (
     get_email_address_index,
     rebuild_email_address_index,
 )
+from suite.mail.store.quota import record_message_access
 from suite.mail.utils import (
     get_config,
     log_mail_error,
 )
 from suite.mail.utils.dt import normalize_utc_z, to_user_timezone
 from suite.mail.utils.email_parser import EmailParser
-from suite.mail.utils.logger import get_push_logger
+from suite.mail.utils.logger import count_full_reads, get_push_logger
 from suite.mail.utils.quoted_content import strip_quote_trail
+from suite.mail.utils.reaction import MAILING_LIST_PROPERTIES, from_mailing_list, read_reactions
 from suite.mail.utils.user import get_account_emails, get_sync_state, update_sync_state
-from suite.utils import clean_text, convert_html_to_text, enqueue_job, parse_filters, user_context
+from suite.utils import clean_text, convert_html_to_text, enqueue_job, parse_filters, text_of, user_context
 from suite.utils.dt import get_utc_now
 from suite.utils.lock import acquire_lock, release_lock
 from suite.utils.validation import JSONList
@@ -85,7 +99,16 @@ EMAIL_PROPERTIES = [
     "textBody",
     "bodyValues",
     "attachments",
+    *MAILING_LIST_PROPERTIES,
 ]
+
+
+def _split_name(name: str) -> tuple[str, str]:
+    """A message's name is `<account>|<email id>`; any other name names no message."""
+    account, separator, id = (name or "").partition("|")
+    if not separator or not account or not id or "|" in id:
+        raise frappe.DoesNotExistError(_("Message not found or you do not have permission to view it."))
+    return account, id
 
 
 class MailMessage(Document):
@@ -284,7 +307,7 @@ class MailMessage(Document):
         raise NotImplementedError
 
     def load_from_db(self) -> MailMessage:
-        account, id = self.name.split("|")
+        account, id = _split_name(self.name)
         if messages := get_messages(account, ids=[id]):
             return super(Document, self).__init__(messages[0])
 
@@ -294,7 +317,7 @@ class MailMessage(Document):
         raise NotImplementedError
 
     def delete(self) -> None:
-        account, id = self.name.split("|")
+        account, id = _split_name(self.name)
         delete_messages(account, [id])
 
     @staticmethod
@@ -338,7 +361,6 @@ class MailMessage(Document):
             if filters.get("has_attachment"):
                 filter["hasAttachment"] = True
 
-            # The API listens UTC: a naive filter value is read as UTC, not system time.
             for field in ("before", "after"):
                 if value := filters.get(field):
                     filter[field] = normalize_utc_z(value)
@@ -394,19 +416,19 @@ class MailMessage(Document):
                 )
             )
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def save_draft(self) -> MailQueue:
         """Save the Mail Message as a draft."""
 
         return self._update_or_submit_draft(save_as_draft=True)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def submit(self, send_at: str | None = None) -> MailQueue:
         """Submit the draft Mail Message. `send_at` (system-time string) schedules delivery via FUTURERELEASE."""
 
         return self._update_or_submit_draft(save_as_draft=False, send_at=send_at)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def move_to_mailbox(self, mailbox_id: str) -> None:
         """Move the Mail Message to a specified mailbox."""
 
@@ -414,7 +436,7 @@ class MailMessage(Document):
         move_messages_to_mailbox(self.account, [self.id], mailbox_id)
         self.reload()
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def add_to_mailbox(self, mailbox_id: str) -> None:
         """Add the Mail Message to a specified mailbox."""
 
@@ -422,7 +444,7 @@ class MailMessage(Document):
         add_messages_to_mailbox(self.account, [self.id], mailbox_id)
         self.reload()
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def remove_from_mailbox(self, mailbox_id: str) -> None:
         """Remove the Mail Message from a specified mailbox."""
 
@@ -430,14 +452,14 @@ class MailMessage(Document):
         remove_messages_from_mailbox(self.account, [self.id], mailbox_id)
         self.reload()
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def set_seen(self, seen: bool) -> None:
         """Set the Mail Message as seen or unseen."""
 
         set_seen_status(self.account, [self.id], seen)
         self.reload()
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def set_flagged(self, flagged: bool) -> None:
         """Set the Mail Message as flagged or unflagged."""
 
@@ -451,7 +473,6 @@ class MailMessage(Document):
         recipients = []
 
         if self.email_type == "Sent":
-            # To = original To
             for rcpt in self.recipients:
                 if rcpt.type == "To":
                     recipients.append(
@@ -459,7 +480,6 @@ class MailMessage(Document):
                     )
 
         elif self.email_type == "Received":
-            # To = Reply-To if present, else From
             if self.reply_to:
                 recipients.extend(
                     {"type": "To", "display_name": rt.display_name, "email": rt.email} for rt in self.reply_to
@@ -476,8 +496,6 @@ class MailMessage(Document):
         recipients = []
 
         if self.email_type == "Sent":
-            # To = original To
-            # Cc = original Cc
             for rcpt in self.recipients:
                 if rcpt.type in ["To", "Cc"]:
                     recipients.append(
@@ -485,7 +503,6 @@ class MailMessage(Document):
                     )
 
         elif self.email_type == "Received":
-            # To = Reply-To if present, else From
             if self.reply_to:
                 recipients.extend(
                     {"type": "To", "display_name": rt.display_name, "email": rt.email} for rt in self.reply_to
@@ -493,7 +510,6 @@ class MailMessage(Document):
             else:
                 recipients.append({"type": "To", "display_name": self.from_name, "email": self.from_email})
 
-            # Cc = (original To + original Cc) minus account addresses
             account_addresses = get_account_emails(self.account)
             for rcpt in self.recipients:
                 if rcpt.type in ["To", "Cc"] and rcpt.email not in account_addresses:
@@ -702,7 +718,7 @@ class MailMessage(Document):
         return recipients
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_delete(names: JSONList[str]) -> None:
     """Delete multiple Mail Messages based on their names."""
 
@@ -803,56 +819,6 @@ def fetch_messages(
     return messages[:limit], total
 
 
-def fetch_threads(
-    account: str, filter: dict | None = None, position: int = 0, limit: int = 50
-) -> dict[str, list[dict]]:
-    """Returns a page of threads matching the filter.
-
-    Each thread ID is mapped to the full list of messages in that thread (the entire conversation
-    across all mailboxes), ordered oldest to newest.
-    """
-
-    client = get_account_client(account)
-    with client.batch() as b:
-        q = b.mail.email.query(
-            filter=filter or {},
-            sort=[{"property": "receivedAt", "isAscending": False}],
-            collapseThreads=True,
-            position=position,
-            limit=limit,
-        )
-        g = b.mail.email.get(ids=q.ref_ids(), properties=["threadId"])
-        t = b.mail.thread.get(ids=g.ref_list("threadId"), properties=["id", "emailIds"])
-
-    thread_email_ids = {
-        thread["id"]: thread.get("emailIds", []) for thread in (th.to_wire() for th in t.result.items)
-    }
-    if not thread_email_ids:
-        return {}
-
-    # Fetch every message in the page's threads once, then group them back by thread.
-    threads: dict[str, list[dict]] = {thread_id: [] for thread_id in thread_email_ids}
-    email_ids = [email_id for ids in thread_email_ids.values() for email_id in ids]
-    for message in get_messages(account, email_ids):
-        if message["thread_id"] in threads:
-            threads[message["thread_id"]].append(message)
-
-    # Order each conversation oldest to newest so callers don't have to re-sort.
-    return {
-        thread_id: sorted(messages, key=lambda message: message["received_at"])
-        for thread_id, messages in threads.items()
-    }
-
-
-def fetch_thread(account: str, thread_id: str, sort: Literal["asc", "desc"] = "asc") -> list[dict]:
-    """Returns a list of messages in a thread based on the provided thread ID."""
-
-    ids = get_thread_email_ids(account, [thread_id]).get(thread_id, [])
-    messages = get_messages(account, ids=ids)
-
-    return sorted(messages, key=lambda m: m["received_at"], reverse=(sort == "desc"))
-
-
 def get_thread_email_ids(account: str, thread_ids: list[str]) -> dict[str, list[str]]:
     """Returns a mapping of thread ID to the email IDs in that thread."""
 
@@ -864,73 +830,95 @@ def get_thread_email_ids(account: str, thread_ids: list[str]) -> dict[str, list[
     return {thread["id"]: thread.get("emailIds", []) for thread in (th.to_wire() for th in threads)}
 
 
-def search_messages(
-    account: str, filter: dict, position: int = 0, limit: int = 20, sort: list[dict] | None = None
-) -> tuple[list[dict], int]:
-    """Returns a list of messages and total count based on the provided search filter."""
-
-    if not account or not filter:
-        frappe.throw(_("Account and filter are required."))
-
-    fields = [
-        "name",
-        "id",
-        "subject",
-        "preview",
-        "recipients",
-        "sent_at",
-        "received_at",
-        "from_name",
-        "from_email",
-        "thread_id",
-        "mailboxes",
-        "attachments",
-        "seen",
-    ]
-
-    messages, total = fetch_messages(account, filter=filter, position=position, limit=limit, sort=sort)
-    return [{field: message[field] for field in fields} for message in messages], total
-
-
 def get_messages(account: str, ids: list[str]) -> list[dict]:
     """Returns a list of messages for the provided IDs in the same order as ids."""
 
-    get_user_for_jmap_account(account, allow_system_manager=False, raise_exception=True)
+    user = get_user_for_jmap_account(account, allow_system_manager=False, raise_exception=True)
 
-    cached_messages = _get_cached_messages(account, ids)
+    holds = holds_account(account, user)
+    cached_messages: dict[str, dict | None] = {}
+    if holds:
+        cached_messages = _get_cached_messages(account, ids)
+
+    classify = classification.is_enabled()
+    mailboxes = get_cached_mailboxes(account)
 
     messages = {}
     ids_to_fetch = []
     for id in ids:
-        if cached_message := cached_messages.get(id):
-            messages[id] = cached_message
+        cached_message = cached_messages.get(id)
+        if cached_message and (cached_message.get("classified") or not classify):
+            messages[id] = with_folder_names(cached_message, mailboxes)
         else:
             ids_to_fetch.append(id)
 
     if ids_to_fetch:
+        count_full_reads(len(ids_to_fetch))
+        fetched_at = _now()
         client = get_account_client(account)
-        emails = [
-            e.to_wire()
-            for e in chunked_get(
-                client,
-                lambda b, chunk: b.mail.email.get(
-                    ids=chunk, properties=EMAIL_PROPERTIES, fetchAllBodyValues=True
-                ),
-                ids_to_fetch,
-            )
-        ]
-        mailbox_map = {mb["id"]: mb["name"] for mb in get_cached_mailboxes(account)}
+        emails = chunked_get(
+            client,
+            lambda b, chunk: b.mail.email.get(
+                ids=chunk, properties=full_properties(), fetchAllBodyValues=True
+            ),
+            ids_to_fetch,
+        )
+        messages.update(cache_fetched(account, client, [e.to_wire() for e in emails], fetched_at, mailboxes))
 
-        messages_to_cache = {}
-        for email in emails:
-            message = format_message(account, mailbox_map, email)
-            messages_to_cache[message["id"]] = message
-            messages[message["id"]] = message
-
-        if messages_to_cache:
-            _cache_messages(account, messages_to_cache)
-
+    record_message_access(account, list(messages))
     return [messages[id] for id in ids if id in messages]
+
+
+def full_properties() -> list[str]:
+    """What a message is read in full with: classification's headers too while it is on."""
+
+    return (
+        EMAIL_PROPERTIES + classification.EMAIL_PROPERTIES
+        if classification.is_enabled()
+        else EMAIL_PROPERTIES
+    )
+
+
+def with_folder_names(message: dict, mailboxes: list[dict]) -> dict:
+    """A cached message with its folders named as they are named now: a folder renamed since it was
+    cached kept its old name on it (B15)."""
+
+    names = {mailbox["id"]: mailbox.get("name") for mailbox in mailboxes}
+    for folder in message.get("mailboxes") or []:
+        folder["mailbox_name"] = names.get(folder["mailbox_id"], folder.get("mailbox_name"))
+    return message
+
+
+def cache_fetched(
+    account: str, client: SuiteJMAPClient, emails: list[dict], fetched_at: float, mailboxes: list[dict]
+) -> dict[str, dict]:
+    """Format, classify and cache messages read in full, by id. `fetched_at` is when the read began."""
+
+    classify = classification.is_enabled()
+    owed = classification.classify_emails(client, account, emails, mailboxes) if classify else set()
+    owed -= _given_up(account, owed)
+
+    mailbox_map = {mb["id"]: mb.get("name") for mb in mailboxes}
+
+    messages = {}
+    for email in emails:
+        message = format_message(account, mailbox_map, email)
+        if classify and message["id"] not in owed:
+            message["classified"] = 1
+        messages[message["id"]] = message
+
+    messages_to_cache = (
+        {id: message for id, message in messages.items() if not message.get("date_unknown")}
+        if holds_account(account, client.user) and _may_cache(account, fetched_at)
+        else {}
+    )
+    for id in _written_since(account, list(messages_to_cache), fetched_at):
+        messages_to_cache.pop(id)
+    if messages_to_cache:
+        _cache_messages(account, messages_to_cache)
+        if changed := _written_since(account, list(messages_to_cache), fetched_at):
+            get_data_store(account).delete_many(Entity.EMAIL, keys=list(changed))
+    return messages
 
 
 def get_message_ids(
@@ -967,7 +955,7 @@ def get_message_ids(
 
 def _update_emails(
     account: str, emails: list[dict], replace_keywords: bool = False, replace_mailboxes: bool = False
-) -> None:
+) -> SetResult:
     """Update email keywords/mailboxes, as whole-value replacement or per-key patches."""
 
     payload = {}
@@ -990,7 +978,7 @@ def _update_emails(
             raise ValueError("At least one of 'keywords' or 'mailbox_ids' must be provided for update.")
 
     client = get_account_client(account)
-    chunked_set(client, lambda b, chunk: b.mail.email.set(update=chunk), payload)
+    return chunked_set(client, lambda b, chunk: b.mail.email.set(update=chunk), payload)
 
 
 def _delete_emails(account: str, ids: list[str]) -> None:
@@ -1011,10 +999,10 @@ def delete_messages(account: str, ids: list[str]) -> None:
         _remove_cached_messages(account, ids)
     except Exception:
         log_mail_error(
-            _("Failed to delete mail(s)"),
+            _("Failed to delete mail"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to delete mail(s)."))
+        frappe.throw(_("Failed to delete mail."))
 
 
 def empty_mailbox(account: str, mailbox_id: str) -> None:
@@ -1042,10 +1030,10 @@ def empty_mailbox(account: str, mailbox_id: str) -> None:
             _remove_cached_messages(account, ids)
     except Exception:
         log_mail_error(
-            _("Failed to empty mailbox"),
+            _("Failed to empty folder"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to empty mailbox."))
+        frappe.throw(_("Failed to empty folder."))
 
 
 def move_messages_to_mailbox(account: str, ids: list[str], mailbox_id: str) -> None:
@@ -1060,10 +1048,36 @@ def move_messages_to_mailbox(account: str, ids: list[str], mailbox_id: str) -> N
         _remove_cached_messages(account, ids)
     except Exception:
         log_mail_error(
-            _("Failed to move mail(s) to mailbox"),
+            _("Failed to move mail to folder"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to move mail(s) to mailbox."))
+        frappe.throw(_("Failed to move mail to folder."))
+
+
+def _try_update_emails(
+    account: str, emails: list[dict], error: str, **replace: bool
+) -> tuple[list[str], bool]:
+    """Updates emails as far as the server will, returning the ids it updated and whether that was
+    all of them: a failure part way still says what it had already updated."""
+
+    try:
+        result = _update_emails(account, emails, **replace)
+        complete = not result.not_updated
+    except Exception as e:
+        log_mail_error(error, frappe.get_traceback(with_context=True))
+        result, complete = getattr(e, "applied", None) or SetResult(), False
+    return [email["id"] for email in emails if email["id"] in result.updated], complete
+
+
+def try_move_messages(account: str, ids: list[str], mailbox_id: str) -> tuple[list[str], bool]:
+    """Moves messages to a mailbox as far as the server will (see `_try_update_emails`)."""
+
+    emails = [{"id": id, "mailbox_ids": {mailbox_id: True}} for id in ids]
+    moved, complete = _try_update_emails(
+        account, emails, _("Failed to move mail to folder"), replace_mailboxes=True
+    )
+    _remove_cached_messages(account, moved)
+    return moved, complete
 
 
 def set_messages_mailboxes(account: str, mails: list[dict]) -> None:
@@ -1087,10 +1101,51 @@ def set_messages_mailboxes(account: str, mails: list[dict]) -> None:
         _remove_cached_messages(account, [mail["id"] for mail in mails])
     except Exception:
         log_mail_error(
-            _("Failed to restore mailbox membership for mail(s)"),
+            _("Failed to restore folders for mail"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to restore mailbox membership for mail(s)."))
+        frappe.throw(_("Failed to restore folders for mail."))
+
+
+def restore_messages(account: str, snapshot: list[dict]) -> list[str]:
+    """Put each message of `snapshot` back as it was: its folders (`mailbox_ids`) and `keywords`,
+    whole. A message gone since is left out. The ids put back."""
+
+    if not snapshot:
+        return []
+    ids = [message["id"] for message in snapshot]
+    _note_written(account, ids)
+    result = chunked_set(
+        get_account_client(account),
+        lambda b, chunk: b.mail.email.set(update=chunk),
+        {
+            message["id"]: {
+                "mailboxIds": dict.fromkeys(message["mailbox_ids"], True),
+                "keywords": {keyword: True for keyword, held in message["keywords"].items() if held},
+            }
+            for message in snapshot
+        },
+    )
+    _remove_cached_messages(account, ids)
+    return list(result.updated)
+
+
+def get_messages_mailboxes(account: str, ids: list[str]) -> list[dict]:
+    """Each message's mailbox membership and junk status, as `set_messages_mailboxes` restores them."""
+
+    emails = chunked_get(
+        get_account_client(account),
+        lambda b, chunk: b.mail.email.get(ids=chunk, properties=["id", "mailboxIds", "keywords"]),
+        ids,
+    )
+    return [
+        {
+            "id": email["id"],
+            "mailbox_ids": [mailbox_id for mailbox_id, held in email["mailboxIds"].items() if held],
+            "junk": int(bool((email.get("keywords") or {}).get("$junk"))),
+        }
+        for email in (e.to_wire() for e in emails)
+    ]
 
 
 def add_messages_to_mailbox(account: str, ids: list[str], mailbox_id: str) -> None:
@@ -1105,10 +1160,10 @@ def add_messages_to_mailbox(account: str, ids: list[str], mailbox_id: str) -> No
         _remove_cached_messages(account, ids)
     except Exception:
         log_mail_error(
-            _("Failed to add mail(s) to mailbox"),
+            _("Failed to add mail to folder"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to add mail(s) to mailbox."))
+        frappe.throw(_("Failed to add mail to folder."))
 
 
 def remove_messages_from_mailbox(account: str, ids: list[str], mailbox_id: str) -> None:
@@ -1123,42 +1178,184 @@ def remove_messages_from_mailbox(account: str, ids: list[str], mailbox_id: str) 
         _remove_cached_messages(account, ids)
     except Exception:
         log_mail_error(
-            _("Failed to remove mail(s) from mailbox"),
+            _("Failed to remove mail from folder"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to remove mail(s) from mailbox."))
+        frappe.throw(_("Failed to remove mail from folder."))
+
+
+def _patch_cached(account: str, ids: list[str], patch: Callable[[dict], None]) -> set[str]:
+    """Change the cached copies of these messages in place, as `patch` does to each; the ids changed.
+
+    Read and written in one transaction (see DataStore.update_many): two patches at once both land,
+    and a copy evicted meanwhile stays evicted rather than coming back stale (B13).
+    """
+
+    def change(message: dict) -> dict:
+        patch(message)
+        return message
+
+    return get_data_store(account).update_many(Entity.EMAIL, ids, change)
+
+
+def _set_keyword(message: dict, keyword: str, held: bool) -> None:
+    keywords = json.loads(message["keywords"])
+    if held:
+        keywords[keyword] = True
+    else:
+        keywords.pop(keyword, None)
+    message["keywords"] = json.dumps(keywords, indent=4)
+    if keyword.startswith("$") and keyword[1:] in FLAG_KEYWORDS:
+        message[keyword[1:]] = cint(held)
+
+
+def _cache_seen(account: str, ids: list[str], seen: bool) -> None:
+    """Bring the cached copies of these messages in line with their new seen status."""
+
+    _patch_cached(account, ids, lambda message: _set_keyword(message, "$seen", seen))
+
+
+def try_set_seen(account: str, ids: list[str], seen: bool = True) -> tuple[list[str], bool]:
+    """Sets the seen status of messages as far as the server will (see `_try_update_emails`)."""
+
+    emails = [{"id": id, "keywords": {"$seen": seen}} for id in ids]
+    _note_written(account, ids)
+    changed, complete = _try_update_emails(
+        account, emails, _("Failed to set seen status for mail"), replace_keywords=False
+    )
+    _cache_seen(account, changed, seen)
+    _note_written(account, changed)
+    return changed, complete
+
+
+def own_mail(account: str, messages: list[dict]) -> set[str]:
+    """The ids of the `messages` that are your own mail, which is always read.
+
+    Your own mail is mail you sent: from one of the account's addresses, with a copy in Sent. The copy
+    delivered back to you when you are also a recipient (in Cc, or a group you are in) shares that
+    copy's Message-ID. The address alone is not enough: an account may hold a shared or a group
+    address, whose mail other people and systems send. Messages are as cached (`from_email`,
+    `message_id`, `thread_id`, `draft`); see `as_own_mail_candidate` for one read from the server.
+    """
+
+    own_addresses = set(get_account_emails(account))
+    candidates = [
+        message
+        for message in messages
+        if not message.get("draft")
+        and message.get("message_id")
+        and (message.get("from_email") or "").lower() in own_addresses
+    ]
+    if not candidates:
+        return set()
+    sent = get_mailbox_id_by_role(account, "sent")
+    if not sent:
+        return set()
+
+    client = get_account_client(account)
+    threads = chunked_get(
+        client,
+        lambda b, chunk: b.mail.thread.get(ids=chunk, properties=["emailIds"]),
+        list({message["thread_id"] for message in candidates}),
+    )
+    email_ids = [id for thread in threads for id in thread.to_wire().get("emailIds") or []]
+    emails = chunked_get(
+        client,
+        lambda b, chunk: b.mail.email.get(ids=chunk, properties=["messageId", "mailboxIds"]),
+        email_ids,
+    )
+    sent_message_ids = {
+        message_id
+        for email in (e.to_wire() for e in emails)
+        if (email.get("mailboxIds") or {}).get(sent)
+        for message_id in email.get("messageId") or []
+    }
+    return {message["id"] for message in candidates if message["message_id"] in sent_message_ids}
+
+
+OWN_MAIL_PROPERTIES = ["id", "from", "messageId", "threadId", "keywords"]
+
+
+def as_own_mail_candidate(email: dict) -> dict:
+    """An email read from the server with `OWN_MAIL_PROPERTIES`, in the shape `own_mail` reads."""
+
+    keywords = email.get("keywords") or {}
+    return {
+        "id": email["id"],
+        "from_email": ((email.get("from") or [{}])[0]).get("email"),
+        "message_id": (email.get("messageId") or [None])[0],
+        "thread_id": email.get("threadId"),
+        "draft": keywords.get("$draft"),
+    }
+
+
+def _received_only(account: str, ids: list[str]) -> list[str]:
+    """`ids` less your own mail, read from the server: the ids alone don't say who sent it."""
+
+    emails = chunked_get(
+        get_account_client(account),
+        lambda b, chunk: b.mail.email.get(ids=chunk, properties=OWN_MAIL_PROPERTIES),
+        ids,
+    )
+    own = own_mail(account, [as_own_mail_candidate(e.to_wire()) for e in emails])
+    return [id for id in ids if id not in own]
 
 
 def set_seen_status(account: str, ids: list[str], seen: bool = True) -> None:
-    """Set the seen status for messages."""
+    """Set the seen status for messages. Your own mail stays read: marking it unread passes it by."""
 
     if not account or not ids:
         frappe.throw(_("Account and Mail IDs are required."))
 
+    if not seen:
+        ids = _received_only(account, ids)
+        if not ids:
+            return
+
+    _note_written(account, ids)
     try:
         emails = [{"id": id, "keywords": {"$seen": seen}} for id in ids]
         _update_emails(account, emails, replace_keywords=False)
-
-        messages_to_cache = {}
-        for message_id, message in _get_cached_messages(account, ids).items():
-            if message:
-                keywords = json.loads(message["keywords"])
-                keywords["$seen"] = bool(seen)
-
-                message["seen"] = cint(seen)
-                message["keywords"] = json.dumps(keywords, indent=4)
-
-                messages_to_cache[message_id] = message
-
-        if messages_to_cache:
-            _cache_messages(account, messages_to_cache)
+        _cache_seen(account, ids, seen)
+        _note_written(account, ids)
 
     except Exception:
         log_mail_error(
-            _("Failed to set seen status for mail(s)"),
+            _("Failed to set seen status for mail"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to set seen status for mail(s)."))
+        frappe.throw(_("Failed to set seen status for mail."))
+
+
+def is_unscreened_message(message: dict) -> bool:
+    """Whether the message is from a sender nobody has allowed or denied yet (UNSCREENED_KEYWORD)."""
+
+    keywords = message.get("keywords") or {}
+    if isinstance(keywords, str):
+        keywords = json.loads(keywords or "{}")
+    return bool(keywords.get(UNSCREENED_KEYWORD))
+
+
+def set_unscreened_status(account: str, ids: list[str], unscreened: bool) -> None:
+    """Put the unscreened keyword on messages, or take it off (see UNSCREENED_KEYWORD)."""
+
+    if not account or not ids:
+        frappe.throw(_("Account and Mail IDs are required."))
+
+    _note_written(account, ids)
+    try:
+        value = True if unscreened else None
+        _update_emails(account, [{"id": id, "keywords": {UNSCREENED_KEYWORD: value}} for id in ids])
+
+        _patch_cached(account, ids, lambda message: _set_keyword(message, UNSCREENED_KEYWORD, unscreened))
+        _note_written(account, ids)
+
+    except Exception:
+        log_mail_error(
+            _("Failed to change the screening of mail"),
+            frappe.get_traceback(with_context=True),
+        )
+        frappe.throw(_("Failed to change the screening of mail."))
 
 
 def set_flagged_status(account: str, ids: list[str], flagged: bool = True) -> None:
@@ -1167,30 +1364,57 @@ def set_flagged_status(account: str, ids: list[str], flagged: bool = True) -> No
     if not account or not ids:
         frappe.throw(_("Account and Mail IDs are required."))
 
+    _note_written(account, ids)
     try:
         emails = [{"id": id, "keywords": {"$flagged": flagged}} for id in ids]
         _update_emails(account, emails, replace_keywords=False)
 
-        messages_to_cache = {}
-        for message_id, message in _get_cached_messages(account, ids).items():
-            if message:
-                keywords = json.loads(message["keywords"])
-                keywords["$flagged"] = bool(flagged)
-
-                message["flagged"] = cint(flagged)
-                message["keywords"] = json.dumps(keywords, indent=4)
-
-                messages_to_cache[message_id] = message
-
-        if messages_to_cache:
-            _cache_messages(account, messages_to_cache)
+        _patch_cached(account, ids, lambda message: _set_keyword(message, "$flagged", flagged))
+        _note_written(account, ids)
 
     except Exception:
         log_mail_error(
-            _("Failed to set flagged status for mail(s)"),
+            _("Failed to set flagged status for mail"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to set flagged status for mail(s)."))
+        frappe.throw(_("Failed to set flagged status for mail."))
+
+
+def set_pinned_status(
+    account: str, ids: list[str], pinned: bool = True, mailbox: str | None = None
+) -> list[str]:
+    """Pin the conversation these messages are in a folder, or unpin it there; returns the messages
+    changed.
+
+    A pin belongs to the folder it is made in, the Inbox unless `mailbox` names another that takes
+    pins (see suite.mail.pins). It goes on what the messages hold in that folder, under the folder's
+    own keyword; it comes off all of them, wherever each is now.
+    """
+
+    if not account or not ids:
+        frappe.throw(_("Account and Mail IDs are required."))
+
+    mailboxes = get_cached_mailboxes(account)
+    inbox = next((m["id"] for m in mailboxes if (m.get("role") or "").lower() == "inbox"), None)
+    folder = mailbox or inbox
+    if not any(m["id"] == folder and takes_pins(m) for m in mailboxes):
+        frappe.throw(_("Mail in this folder can't be pinned."))
+    keyword = pin_keyword(folder, inbox)
+
+    if pinned:
+        ids = [mail["id"] for mail in get_messages_mailboxes(account, ids) if folder in mail["mailbox_ids"]]
+        if not ids:
+            frappe.throw(_("Only mail in this folder can be pinned here."))
+
+    try:
+        value = True if pinned else None
+        _update_emails(account, [{"id": id, "keywords": {keyword: value}} for id in ids])
+    except Exception:
+        log_mail_error(_("Failed to change the pin of mail"), frappe.get_traceback(with_context=True))
+        frappe.throw(_("Failed to change the pin of mail."))
+
+    _remove_cached_messages(account, ids)
+    return ids
 
 
 def set_spam_status(account: str, ids: list[str], spam: bool = True) -> None:
@@ -1214,10 +1438,10 @@ def set_spam_status(account: str, ids: list[str], spam: bool = True) -> None:
         _remove_cached_messages(account, ids)
     except Exception:
         log_mail_error(
-            _("Failed to set spam status for mail(s)"),
+            _("Failed to set spam status for mail"),
             frappe.get_traceback(with_context=True),
         )
-        frappe.throw(_("Failed to set spam status for mail(s)."))
+        frappe.throw(_("Failed to set spam status for mail."))
 
 
 def fetch_blob(account: str, blob_id: str, name: str | None = None) -> bytes:
@@ -1232,12 +1456,16 @@ def fetch_blobs(account: str, blobs: list[str] | list[tuple[str, str | None]]) -
     if not account:
         frappe.throw(_("Account is required."))
 
-    get_user_for_jmap_account(account, allow_system_manager=False, raise_exception=True)
+    user = get_user_for_jmap_account(account, allow_system_manager=False, raise_exception=True)
 
     if isinstance(blobs, list) and all(isinstance(b, str) for b in blobs):
         blobs = [(blob_id, None) for blob_id in blobs]
 
-    cached_blobs = _get_cached_blobs(account, [blob_id for blob_id, _name in blobs])
+    blob_ids = [blob_id for blob_id, _name in blobs]
+    holds = holds_account(account, user)
+    cached_blobs: dict[str, bytes | None] = {}
+    if holds:
+        cached_blobs = _get_cached_blobs(account, blob_ids)
 
     result = {}
     blobs_to_fetch = []
@@ -1259,7 +1487,7 @@ def fetch_blobs(account: str, blobs: list[str] | list[tuple[str, str | None]]) -
             blobs_to_cache[blob_id] = content
             result[blob_id] = content
 
-        if blobs_to_cache:
+        if blobs_to_cache and holds:
             _cache_blobs(account, blobs_to_cache)
 
         return result
@@ -1274,34 +1502,88 @@ def fetch_blobs(account: str, blobs: list[str] | list[tuple[str, str | None]]) -
 def preview_from_html(html_body: str) -> str:
     """Returns preview text for an HTML body, excluding the quoted reply trail."""
 
-    soup = BeautifulSoup(html_body, "html.parser")
-    # Strip the same quote trails the client collapses (see EmailContent.vue) so the preview
-    # surfaces the new content instead of "On ... wrote:" and everything below it.
-    strip_quote_trail(soup)
+    return body_and_preview(html_body, {})[1]
 
-    # A message that is nothing but a quote would otherwise get a blank preview.
-    return convert_html_to_text(str(soup)) or convert_html_to_text(html_body)
+
+FLAG_KEYWORDS = ("draft", "junk", "seen", "flagged", "answered", "forwarded")
+
+
+def mutable_fields(account: str, mailbox_map: dict, keywords: dict, mailbox_ids: dict) -> dict:
+    """The fields of a formatted message that change: what its keywords and folders say.
+
+    The rest of a message never changes in JMAP, so these are all a change to it touches, in a full
+    message (`format_message`) and in a skeleton (`suite.mail.conversations`) alike.
+    """
+
+    return {
+        "keywords": json.dumps(keywords, indent=4),
+        "mailboxes": format_mailboxes(account, mailbox_map, mailbox_ids),
+        **{key: cint(keywords.get(f"${key}", False)) for key in FLAG_KEYWORDS},
+    }
+
+
+def format_mailboxes(account: str, mailbox_map: dict, mailbox_ids: dict) -> list[dict]:
+    """A message's JMAP `mailboxIds` as the folders it is in."""
+
+    return [
+        {
+            "mailbox": f"{account}|{mailbox_id}",
+            "mailbox_id": mailbox_id,
+            "mailbox_name": mailbox_map.get(mailbox_id),
+        }
+        for mailbox_id, held in mailbox_ids.items()
+        if held
+    ]
+
+
+def format_part(part: dict) -> dict:
+    """A JMAP EmailBodyPart, as far as it was read, in a formatted message's fields."""
+
+    return {
+        "part_id": part.get("partId"),
+        "blob_id": part.get("blobId"),
+        "size": part.get("size"),
+        "filename": part.get("name"),
+        "type": part.get("type"),
+        "charset": part.get("charset"),
+        "disposition": part.get("disposition"),
+        "cid": part.get("cid"),
+        "language": str(part.get("language")),
+        "location": part.get("location"),
+    }
+
+
+def format_attachment_parts(account: str, parts: list[dict]) -> list[dict]:
+    """A message's attachment parts, each with the URL it downloads from."""
+
+    attachments = [format_part(part) for part in parts]
+    for attachment in attachments:
+        if blob_id := attachment["blob_id"]:
+            params = f"account={account}&blob_id={blob_id}"
+            if filename := attachment["filename"]:
+                params += f"&filename={quote(filename)}"
+            attachment["url"] = f"/api/method/suite.mail.api.mail.get_attachment?{params}"
+    return attachments
+
+
+def recipients_of(message: dict) -> list[dict]:
+    """A message's To, Cc and Bcc, each with its kind."""
+
+    return [
+        {"type": key.title(), "display_name": recipient["name"], "email": recipient["email"]}
+        for key in ("to", "cc", "bcc")
+        for recipient in message.get(key) or []
+    ]
 
 
 def format_message(account: str, mailbox_map: dict, message: dict) -> dict:
     """Returns a formatted message dictionary for the provided message data."""
 
-    def convert_img_src_from_cid_to_url(html_body: str, cid: str, url: str) -> str:
-        """Convert img src from cid to URL in the HTML body."""
-
-        soup = BeautifulSoup(html_body, "html.parser")
-        for img in soup.find_all("img", src=f"cid:{cid}"):
-            img["data-cid"] = cid
-            img["src"] = url
-
-        return str(soup)
-
-    # Served in UTC ``...Z`` — Stalwart's offset form (e.g. ``-05:00``) is normalized here.
-    # Ref: https://github.com/stalwartlabs/stalwart/discussions/2891
     try:
         received_at = normalize_utc_z(message["receivedAt"])
     except Exception:
         received_at = None
+    date_unknown = not received_at and not message["sentAt"]
     if not received_at:
         message["receivedAt"] = message["sentAt"] or normalize_utc_z(get_utc_now())
         received_at = normalize_utc_z(message["receivedAt"])
@@ -1323,8 +1605,9 @@ def format_message(account: str, mailbox_map: dict, message: dict) -> dict:
         "thread_id": message["threadId"],
         "name": f"{account}|{message['id']}",
         "has_attachment": cint(message["hasAttachment"]),
-        "keywords": json.dumps(message["keywords"], indent=4),
+        "has_body": 1,
         "received_after": time_diff_in_seconds(received_at, sent_at),
+        "mailing_list": cint(from_mailing_list(message)),
     }
 
     for key in ["sender", "from"]:
@@ -1336,18 +1619,8 @@ def format_message(account: str, mailbox_map: dict, message: dict) -> dict:
         for rt in reply_to:
             formatted_message["reply_to"].append({"display_name": rt["name"], "email": rt["email"]})
 
-    formatted_message["recipients"] = []
-    for key in ["to", "cc", "bcc"]:
-        if rcpts := message[key]:
-            titled_key = key.title()
-            for rcpt in rcpts:
-                formatted_message["recipients"].append(
-                    {"type": titled_key, "display_name": rcpt["name"], "email": rcpt["email"]}
-                )
+    formatted_message["recipients"] = recipients_of(message)
 
-    # RFC 8621: htmlBody falls back to the text parts when a message carries no HTML, and
-    # textBody to the HTML parts when it carries no plain text. Taken without checking the
-    # part's type, a plain-text mail lands in html_body and the reader treats prose as markup.
     for key, field, wanted in (
         ("htmlBody", "html_body", "text/html"),
         ("textBody", "text_body", "text/plain"),
@@ -1356,68 +1629,43 @@ def format_message(account: str, mailbox_map: dict, message: dict) -> dict:
         body_values = message.get("bodyValues") or {}
         formatted_message[field] = body_values.get(part["partId"], {}).get("value") if part else None
 
+    formatted_message["attachments"] = format_attachment_parts(account, message["attachments"])
     if html_body := formatted_message["html_body"]:
-        preview = preview_from_html(html_body)
+        inline = {a["cid"]: a["url"] for a in formatted_message["attachments"] if a["cid"] and a.get("url")}
+        formatted_message["html_body"], preview = body_and_preview(html_body, inline)
     elif text_body := formatted_message["text_body"]:
         preview = clean_text(text_body)
     else:
         preview = message.get("preview") or ""
     formatted_message["preview"] = preview[:PREVIEW_MAX_LENGTH]
 
-    formatted_message["mailboxes"] = []
-    for mailbox_id, value in message["mailboxIds"].items():
-        if value:
-            formatted_message["mailboxes"].append(
-                {
-                    "mailbox": f"{account}|{mailbox_id}",
-                    "mailbox_id": mailbox_id,
-                    "mailbox_name": mailbox_map.get(mailbox_id),
-                }
-            )
-
-    for key in ["draft", "junk", "seen", "flagged", "answered", "forwarded"]:
-        formatted_message[key] = cint(message["keywords"].get(f"${key}", False))
+    formatted_message.update(mutable_fields(account, mailbox_map, message["keywords"], message["mailboxIds"]))
 
     for key, field in {"messageId": "message_id", "inReplyTo": "in_reply_to"}.items():
         formatted_message[field] = message[key][0] if message[key] else None
 
-    for key, field in {
-        "attachments": "attachments",
-        "htmlBody": "_html_body",
-        "textBody": "_text_body",
-    }.items():
-        formatted_message[field] = []
-        for p in message[key]:
-            formatted_message[field].append(
-                {
-                    "part_id": p["partId"],
-                    "blob_id": p["blobId"],
-                    "size": p["size"],
-                    "filename": p["name"],
-                    "type": p["type"],
-                    "charset": p["charset"],
-                    "disposition": p["disposition"],
-                    "cid": p["cid"] or random_string(10),
-                    "language": str(p["language"]),
-                    "location": p["location"],
-                }
-            )
-
-    for attachment in formatted_message["attachments"]:
-        if blob_id := attachment["blob_id"]:
-            params = f"account={account}&blob_id={blob_id}"
-            if filename := attachment["filename"]:
-                params += f"&filename={quote(filename)}"
-            attachment["url"] = f"/api/method/suite.mail.api.mail.get_attachment?{params}"
-
-            if attachment["cid"] and formatted_message["html_body"]:
-                formatted_message["html_body"] = convert_img_src_from_cid_to_url(
-                    formatted_message["html_body"],
-                    attachment["cid"],
-                    attachment["url"],
-                )
+    formatted_message["_html_body"] = [format_part(p) for p in message["htmlBody"]]
+    formatted_message["_text_body"] = [format_part(p) for p in message["textBody"]]
+    if date_unknown:
+        formatted_message["date_unknown"] = 1
 
     return formatted_message
+
+
+def body_and_preview(html_body: str, inline: dict[str, str]) -> tuple[str, str]:
+    """A message's HTML with each inline image (`cid:` source, by content id) pointed at its
+    download, and its preview, from one parse of it (P4): it was parsed again for each image."""
+
+    soup = BeautifulSoup(html_body, "html.parser")
+    if inline:
+        for img in soup.find_all("img", src=True):
+            cid = img["src"].removeprefix("cid:") if img["src"].startswith("cid:") else None
+            if cid and (url := inline.get(cid)):
+                img["data-cid"] = cid
+                img["src"] = url
+        html_body = str(soup)
+    strip_quote_trail(soup)
+    return html_body, text_of(soup) or convert_html_to_text(html_body)
 
 
 def _get_total_cache_key(account: str) -> str:
@@ -1436,88 +1684,242 @@ def _get_cached_messages(account: str, ids: list[str]) -> dict[str, dict | None]
 def _cache_messages(account: str, messages: dict[str, dict]) -> None:
     """Store messages in cache with the message ID as the key, and index their addresses for search.
 
-    Only messages the cache hasn't held before are indexed. Caching runs again whenever a message is
-    re-fetched — a flag changed, a mailbox was re-synced — and the index counts every sighting of an
-    address to rank suggestions, so re-indexing the same message would score sync churn as
-    correspondence. The addresses on a message already cached were indexed when it first arrived.
-
-    Being cached is therefore what marks a message indexed, and a message whose addresses did not
-    reach the index does not stay cached. Otherwise the failure would be permanent: the message
-    would never be offered as new again, and the people on it could be missing from suggestions
-    until someone rebuilt the index by hand. If the store will not give the message up either, that
-    rebuild is queued rather than waited for.
+    Only messages the cache hasn't held before are indexed: caching runs again on every flag change,
+    and indexing is safe to repeat but not free. A message is cached only once it is indexed, so a
+    failed index write uncaches it and the next fetch tries again. If the store will not give it up
+    either, an index rebuild is queued. A message back after eviction may be old, so it only fills
+    in names the index lacks.
     """
 
     store = get_data_store(account)
-    # Which of these the cache had never held, answered by the write itself: two fetches racing to
-    # cache the same new message would otherwise both be told it was new and count its addresses
-    # twice. Only one of them gets the message back from here.
-    new_ids = store.set_many(Entity.EMAIL, items=messages)
+    try:
+        new_ids = store.set_many(Entity.EMAIL, items=messages)
+    except ValueError:
+        storable = {}
+        for id, message in messages.items():
+            try:
+                store._serialize(message)
+                storable[id] = message
+            except ValueError:
+                log_mail_error(_("A message too large to cache was left uncached"), f"{account}|{id}")
+        new_ids = store.set_many(Entity.EMAIL, items=storable)
+        messages = storable
 
-    new_messages = [message for message_id, message in messages.items() if message_id in new_ids]
+    new_messages = {id: message for id, message in messages.items() if id in new_ids}
     if not new_messages:
         return
 
-    # Feed sender/recipient addresses into the shared address index; never let indexing break caching.
     try:
-        get_email_address_index(account).index_addresses(_message_addresses(new_messages))
+        evicted = {
+            id for id, held in store.get_many(Entity.EVICTED_EMAIL, list(new_messages)).items() if held
+        }
+        own_addresses = set(get_account_emails(account))
+        addresses = _new_message_addresses(new_messages, evicted, own_addresses)
+        get_email_address_index(account).index_addresses(addresses)
+        if evicted:
+            store.delete_many(Entity.EVICTED_EMAIL, keys=list(evicted))
     except Exception:
         log_mail_error(
             _("Failed to index message addresses for search"), frappe.get_traceback(with_context=True)
         )
-
-        # Uncache what was not indexed, so the next fetch of it is new again and tries once more.
-        # The message is still on the server; the cost of dropping it is one re-fetch, against
-        # addresses that would otherwise never be indexed at all.
-        #
-        # Unconditional on purpose, even though another request may have re-cached one of these in
-        # the meantime: that request found the id already there, so it skipped indexing too, and
-        # sparing its copy would leave the message cached with nobody left to index it — permanently,
-        # since only a cache miss brings it back through here. Its copy is a mirror of the server
-        # (flag changes write there first), so dropping it costs that request a re-fetch, not data.
         try:
-            store.delete_many(Entity.EMAIL, keys=list(new_ids))
-        except Exception:
-            # The store just took these messages and now will not give them up, so nothing here can
-            # put it right: they stay cached, and being cached is what stops them being offered as
-            # new again. Hand it to a rebuild instead, which reconciles the whole index against the
-            # cache. It is deduplicated per account and runs on the long queue, so a spell of
-            # failures queues one repair rather than one apiece, and it is suppressed in turn
-            # because indexing must not break caching — a repair that cannot even be queued is
-            # still on the record above.
-            log_mail_error(
-                _("Failed to uncache messages that could not be indexed"),
-                frappe.get_traceback(with_context=True),
+            store.set_many(Entity.INDEX_OWED, dict.fromkeys(new_ids, True))
+            enqueue_job(
+                "suite.mail.doctype.mail_message.mail_message.index_owed",
+                job_id=f"mail-index-owed:{account}",
+                deduplicate=True,
+                queue="short",
+                account=account,
             )
-
+        except Exception:
+            log_mail_error(
+                _("Failed to owe the indexing of messages"), frappe.get_traceback(with_context=True)
+            )
             with suppress(Exception):
                 rebuild_email_address_index(account)
 
 
-def _remove_cached_messages(account: str, ids: list[str]) -> None:
+def index_owed(account: str) -> None:
+    """Index the addresses of the cached messages whose indexing failed (see _cache_messages)."""
+
+    store = get_data_store(account)
+    owed = list(store.scan(Entity.INDEX_OWED))
+    if not owed:
+        return
+    held = {id: message for id, message in store.get_many(Entity.EMAIL, owed).items() if message}
+    get_email_address_index(account).index_addresses(
+        _message_addresses(list(held.values()), set(get_account_emails(account)))
+    )
+    store.delete_many(Entity.INDEX_OWED, owed)
+
+
+CLASSIFY_TRIES = 3
+
+
+def _given_up(account: str, owed: set[str]) -> set[str]:
+    """Of the messages still owed a category, those tried `CLASSIFY_TRIES` times already."""
+
+    given_up = set()
+    for id in owed:
+        key = frappe.cache.make_key(f"mail:classify-tries:{account}:{id}")
+        tries = frappe.cache.incr(key)
+        frappe.cache.expire(key, 24 * 60 * 60)
+        if tries >= CLASSIFY_TRIES:
+            given_up.add(id)
+    return given_up
+
+
+def _epoch_key(account: str) -> str:
+    return f"mail:cache-epoch:{account}"
+
+
+def _may_cache(account: str, fetched_at: float) -> bool:
+    """Whether a read begun at `fetched_at` may cache what it read.
+
+    Not when the cache was emptied since it began (see _start_over), nor when it ran longer than half
+    the time a change through Suite is remembered (`_WRITTEN_KEEP`): a change made at its start may be
+    forgotten by its end, and the copy it read cached over it (B16).
+    """
+
+    if _now() - fetched_at > _WRITTEN_KEEP / 2:
+        return False
+    epoch = frappe.cache.get_value(_epoch_key(account))
+    return not epoch or fetched_at > float(epoch)
+
+
+_WRITTEN_KEY = "mail:written:{}"
+_WRITTEN_KEEP = 60
+
+
+def _now() -> float:
+    """Redis's clock, so a writer and a reader on different machines tell time alike."""
+
+    seconds, micros = frappe.cache.time()
+    return seconds + micros / 1_000_000
+
+
+def _written_key(account: str, id: str) -> str:
+    return frappe.cache.make_key(_WRITTEN_KEY.format(account) + f":{id}")
+
+
+def _written_since(account: str, ids: list[str], since: float) -> set[str]:
+    """The given messages changed through Suite at or after `since`."""
+
+    if not ids:
+        return set()
+    stamps = frappe.cache.mget([_written_key(account, id) for id in ids])
+    return {id for id, at in zip(ids, stamps, strict=True) if at is not None and float(at) >= since}
+
+
+def _remove_cached_messages(account: str, ids: list[str], is_destroyed: bool = False) -> None:
     """Remove messages from cache for the provided IDs.
 
     Addresses are left in the search index on purpose: it is cumulative, and an address seen in an
-    evicted message is almost always still valid elsewhere. Their correspondence counts are left
-    standing too, and a message re-fetched after this counts again — the cache is what remembers
-    which messages have been seen. Counts rank addresses against each other, so that drift costs
-    an ordering nothing; `rebuild_email_address_index` recomputes them from the cache as it stands.
+    evicted message is almost always still valid elsewhere. A message gone from the server also
+    loses its eviction mark, since it can never come back.
     """
 
     store = get_data_store(account)
     store.delete_many(Entity.EMAIL, keys=ids)
+    if is_destroyed:
+        store.delete_many(Entity.EVICTED_EMAIL, keys=ids)
+        store.delete_many(Entity.EMAIL_PREVIEW, keys=ids)
+        store.delete_many(Entity.EMAIL_REACTION, keys=ids)
+    _note_written(account, ids)
 
 
-def _message_addresses(messages: list[dict]) -> list[dict]:
-    """Flatten cached messages into {name, email} address dicts (sender + recipients)."""
+def _note_written(account: str, ids: list[str]) -> None:
+    """Note that these messages are being changed through Suite, as of now.
+
+    So a read already on its way with a message as it was doesn't cache it back (see get_messages):
+    a list reloading as a message is archived would otherwise keep it unarchived, one reloading as it
+    is read would keep it unread. A writer notes before it writes and again after: before, for a read
+    that fetched the message and has yet to cache it; after, for one that fetched it while the write
+    was on its way.
+    """
+
+    if not ids:
+        return
+    now = _now()
+    with frappe.cache.pipeline() as pipe:
+        for id in ids:
+            pipe.set(_written_key(account, id), now, ex=_WRITTEN_KEEP)
+        pipe.execute()
+
+
+def _new_message_addresses(
+    messages: dict[str, dict], evicted: set[str], own_addresses: set[str]
+) -> list[dict]:
+    """Addresses of newly cached messages, with those back after eviction marked as refetched."""
+
+    refetched = [message for id, message in messages.items() if id in evicted]
+    fresh = [message for id, message in messages.items() if id not in evicted]
+    marked = [{**address, "is_refetched": True} for address in _message_addresses(refetched, own_addresses)]
+    return marked + _message_addresses(fresh, own_addresses)
+
+
+def _message_addresses(messages: list[dict], own_addresses: set[str]) -> list[dict]:
+    """Flatten cached messages into address dicts (sender + recipients) for the address index.
+
+    Recipients of mail sent from one of `own_addresses` carry `last_sent_at`, the Unix time it was
+    sent. Drafts don't count: nothing was sent.
+    """
 
     addresses = []
     for message in messages:
         addresses.append({"name": message.get("from_name"), "email": message.get("from_email")})
+
+        is_sent = not message.get("draft") and (message.get("from_email") or "").lower() in own_addresses
+        sent_at = (
+            {"last_sent_at": int(datetime.fromisoformat(message["sent_at"]).timestamp())} if is_sent else {}
+        )
         for recipient in message.get("recipients") or []:
-            addresses.append({"name": recipient.get("display_name"), "email": recipient.get("email")})
+            addresses.append(
+                {"name": recipient.get("display_name"), "email": recipient.get("email"), **sent_at}
+            )
 
     return addresses
+
+
+def _without_classification_echoes(
+    account: str, client: SuiteJMAPClient, updated_ids: list[str]
+) -> list[str]:
+    """Returns `updated_ids` less the messages whose only change is the category this site gave them.
+
+    Giving a message its category changes it on the server, so the write comes back through
+    Email/changes like an update from anywhere else - and would evict a message cached a moment
+    ago with that very category, to be fetched whole a second time, and tell every open client
+    to reload for it.
+
+    The cached copy is checked against the server rather than taken on trust: the same run of
+    changes can hold a real one, such as the message being read on another device, and that
+    still has to evict it. Keywords and mailboxes are all that can change on an Email.
+    """
+
+    updated_ids = list(updated_ids or [])
+    echoes = classification.take_echoes(account, updated_ids) if updated_ids else set()
+    cached = {id: m for id, m in _get_cached_messages(account, list(echoes)).items() if m} if echoes else {}
+    if not cached:
+        return updated_ids
+
+    emails = chunked_get(
+        client,
+        lambda b, chunk: b.mail.email.get(ids=chunk, properties=["id", "keywords", "mailboxIds"]),
+        list(cached),
+    )
+
+    def held(values: dict) -> set[str]:
+        return {key for key, value in values.items() if value}
+
+    unchanged = set()
+    for email in (e.to_wire() for e in emails):
+        message = cached[email["id"]]
+        same_keywords = held(json.loads(message["keywords"])) == held(email["keywords"])
+        same_mailboxes = {m["mailbox_id"] for m in message["mailboxes"]} == held(email["mailboxIds"])
+        if same_keywords and same_mailboxes:
+            unchanged.add(email["id"])
+
+    return [id for id in updated_ids if id not in unchanged]
 
 
 def _get_cached_blobs(account: str, blob_ids: list[str]) -> dict[str, bytes | None]:
@@ -1534,11 +1936,157 @@ def _cache_blobs(account: str, blobs: dict[str, bytes]) -> None:
     store.set_many(items=blobs)
 
 
-def fetch_changes(user: str, account: str, email_state: str | None = None, ctx: dict | None = None) -> None:
-    """Fetch changes from the server and remove MailMessage documents from the cache."""
+class ListChanges(TypedDict):
+    """What a fetch of changes found for the lists: as announced over the socket, and returned."""
 
+    new_mail_in: list[str]
+    changed: bool
+
+
+def no_list_changes() -> ListChanges:
+    return ListChanges(new_mail_in=[], changed=False)
+
+
+def merge_list_changes(a: ListChanges, b: ListChanges) -> ListChanges:
+    """What two fetches found between them, each mailbox named once."""
+
+    return ListChanges(
+        new_mail_in=list(dict.fromkeys([*a["new_mail_in"], *b["new_mail_in"]])),
+        changed=a["changed"] or b["changed"],
+    )
+
+
+def _fetch_changes_lock(user: str, account: str) -> str:
+    """The lock that keeps one fetch of the account's changes at a time, push or sync.
+
+    Per account, whoever asks: the state is the account's, so two users of a shared account each
+    fetching under a lock of their own read and moved the one state at once (B17).
+    """
+
+    return f"fetch_changes:{account}"
+
+
+def _announce(user: str, account: str, event: str, *message) -> None:
+    """Tell the open tabs of every user who holds the account, not only of the user whose fetch ran.
+
+    The sync state is the account's: once one member's fetch moves it on, no other member's fetch
+    sees these changes again, so a shared mailbox's other members hear them now or never.
+    """
+
+    holders = [member for member in get_account_users(account) if holds_account(account, member)]
+    for member in dict.fromkeys([user, *holders]):
+        frappe.publish_realtime(event, *message, user=member)
+
+
+def _start_over(user: str, account: str, server_state: str) -> ListChanges:
+    """The server can't tell what changed since the stored state, so the account starts again from now.
+
+    Waiting would not help: the server answers the same for that state every time, and the lists would
+    never move again. What changed in between is unknown, so no cached message is trusted and every
+    list reads again in full.
+    """
+
+    frappe.cache.set_value(_epoch_key(account), _now())
+    get_data_store(account).delete_all(Entity.EMAIL)
+    update_sync_state(account, type="email", state=server_state)
+    _announce(user, account, "mail_changed")
+    return ListChanges(new_mail_in=[], changed=True)
+
+
+def _read_changes(client: SuiteJMAPClient, since: str) -> tuple[Any, Any, Any]:
+    """One round of changes since `since`, in one round trip: the changes, the mail created read in
+    full, and the keywords and folders of the mail updated (P1). No more at once than the server
+    reads, so the reads that back-reference it can't be refused for size."""
+
+    limit = client.capabilities.limits.max_objects_in_get
+    with client.batch() as b:
+        changes = b.mail.email.changes(since_state=since, max_changes=limit)
+        created = b.mail.email.get(
+            ids=changes.ref("/created"), properties=full_properties(), fetchAllBodyValues=True
+        )
+        updated = b.mail.email.get(ids=changes.ref("/updated"), properties=["id", "keywords", "mailboxIds"])
+    return changes, created, updated
+
+
+def _items_of(handle: Any) -> list[dict]:
+    return [] if handle.error is not None else [item.to_wire() for item in handle.result.items]
+
+
+def _patch_changed(account: str, updated: list[dict], updated_ids: list[str]) -> list[str]:
+    """Patch the cached copies of the mail changed elsewhere with what it now holds, rather than drop
+    them (P1); the ids of real changes, for the lists to hear of.
+
+    A category this site gave a message comes back as a change like any other; it is no news when
+    the copy held already had it. A message moved back to the Inbox from Junk or Trash without a
+    category is classified again when it is next read, as one new to the Inbox is.
+    """
+
+    if not updated_ids:
+        return []
+    states = {email["id"]: email for email in updated}
+    echoes = classification.take_echoes(account, list(updated_ids))
+    if unread := [id for id in updated_ids if id not in states]:
+        _remove_cached_messages(account, unread)
+    if not states:
+        return list(updated_ids)
+    mailboxes = get_cached_mailboxes(account)
+    names = {mb["id"]: mb.get("name") for mb in mailboxes}
+    roles = {(mb.get("role") or "").lower(): mb["id"] for mb in mailboxes}
+    unchanged: set[str] = set()
+
+    def patch(message: dict) -> None:
+        email = states[message["id"]]
+        before = (message["keywords"], [mb["mailbox_id"] for mb in message["mailboxes"]])
+        was_binned = {roles.get("junk"), roles.get("trash")} & set(before[1])
+        message.update(
+            mutable_fields(account, names, email.get("keywords") or {}, email.get("mailboxIds") or {})
+        )
+        in_inbox = (email.get("mailboxIds") or {}).get(roles.get("inbox"))
+        if was_binned and in_inbox and not classification.get_category(email.get("keywords") or {}):
+            message.pop("classified", None)
+        if (message["keywords"], [mb["mailbox_id"] for mb in message["mailboxes"]]) == before:
+            unchanged.add(message["id"])
+
+    patched = _patch_cached(account, list(states), patch)
+    quiet = {id for id in echoes if id in unchanged or id not in patched}
+    return [id for id in updated_ids if id not in quiet]
+
+
+def _own_unread(account: str, messages: list[dict]) -> set[str]:
+    """The ids of the new mail that is your own and arrived unread: the copy delivered back to you
+    when you are also a recipient. Marked read as it is picked up, before anything notifies of it
+    or counts it, since nothing marks it at delivery. A failure leaves it as it came."""
+
+    unread = [message for message in messages if not message["seen"]]
+    if not unread:
+        return set()
+    try:
+        return own_mail(account, unread)
+    except Exception:
+        log_mail_error(_("Failed to look for your own mail"), frappe.get_traceback(with_context=True))
+        return set()
+
+
+def fetch_changes(
+    user: str, account: str, email_state: str | None = None, ctx: dict | None = None
+) -> ListChanges:
+    """Fetch changes from the server and remove MailMessage documents from the cache.
+
+    A failure is raised: the caller knows whether someone waits on the answer (see
+    locked_fetch_changes and sync_account_changes). Only whoever holds the account syncs it:
+    someone it is shared with would patch and drop the owner's copies from what they can see, so
+    on a push their tabs are only told to read again.
+    """
+
+    found = no_list_changes()
     ctx = ctx or {}
     logger = get_push_logger(ctx)
+    if not holds_account(account, user):
+        logger.debug("account-not-held")
+        if email_state:
+            frappe.publish_realtime("mail_changed", user=user)
+
+        return found
 
     current_state = get_sync_state(account, type="email")
 
@@ -1546,156 +2094,187 @@ def fetch_changes(user: str, account: str, email_state: str | None = None, ctx: 
     ctx["email_state"] = email_state
 
     if not current_state:
-        if not email_state:
-            # A manual or scheduled run carries no state, and storing None would leave the
-            # account re-"initializing" on every run with changes never fetched — seed from
-            # the server's actual Email state instead.
-            try:
-                email_state = get_email_state(account_view(get_jmap_client(user), account))
-                ctx["email_state"] = email_state
-            except Exception:
-                logger.error("email-sync-state-init-failed")
-                log_mail_error(
-                    _("Failed to initialize email sync state"),
-                    frappe.get_traceback(with_context=True),
-                )
-                return
+        try:
+            email_state = get_email_state(account_view(get_jmap_client(user), account))
+            ctx["email_state"] = email_state
+        except Exception:
+            logger.error("email-sync-state-init-failed")
+            raise
 
         if not email_state:
             logger.warning("email-sync-state-unavailable")
-            return
+            return found
 
         logger.info("initializing-email-sync-state")
-        return update_sync_state(account, type="email", state=email_state)
+        update_sync_state(account, type="email", state=email_state)
+        return found
 
     elif email_state == current_state:
         logger.debug("email-state-unchanged")
-        return
+        return found
 
     try:
         logger.debug("fetching-changes-from-server")
 
         client = account_view(get_jmap_client(user), account)
+        since = current_state
+        while True:
+            fetched_at = _now()
+            changes, created, updated = _read_changes(client, since)
 
-        with client.batch() as b:
-            h = b.mail.email.changes(since_state=current_state)
+            try:
+                result = changes.result
+            except MethodError as e:
+                if e.type != "cannotCalculateChanges" or not (server_state := get_email_state(client)):
+                    raise
+                logger.warning("email-changes-not-calculable", new_state=server_state)
+                return merge_list_changes(found, _start_over(user, account, server_state))
 
-        # A method-level failure (e.g. cannotCalculateChanges) raises here, landing in the
-        # except below — the sync state must not advance past changes we never processed.
-        result = h.result
+            if created_ids := result.created:
+                logger.info("new-messages-created", count=len(created_ids))
+                fetched = cache_fetched(
+                    account, client, _items_of(created), fetched_at, get_cached_mailboxes(account)
+                )
+                if messages := [fetched[id] for id in created_ids if id in fetched]:
+                    mailboxes = get_cached_mailboxes(account)
+                    subscribed_mailboxes = set([m["id"] for m in mailboxes if m["isSubscribed"]])
+                    logger.debug("resolved-subscribed-mailboxes", subscribed_mailboxes=subscribed_mailboxes)
 
-        if created_ids := result.created:
-            logger.info("new-messages-created", count=len(created_ids))
+                    disabled_mailboxes = set(
+                        frappe.db.get_all(
+                            "Mailbox Settings",
+                            {"account": account, "disable_push_notification": 1},
+                            pluck="mailbox_id",
+                        )
+                    ) | {
+                        m["id"]
+                        for m in mailboxes
+                        if m["role"] in ["sent", "drafts", "junk", "trash", "archive"]
+                    }
+                    logger.debug("resolved-disabled-mailboxes", disabled_mailboxes=disabled_mailboxes)
 
-            if messages := get_messages(account, ids=created_ids):
-                mailboxes = get_cached_mailboxes(account)
-                subscribed_mailboxes = set([m["id"] for m in mailboxes if m["isSubscribed"]])
-                logger.debug("resolved-subscribed-mailboxes", subscribed_mailboxes=subscribed_mailboxes)
+                    notify_candidates = []
+                    mailboxes_to_reload = set()
+                    reactions = []
+                    own_unread = _own_unread(account, messages)
 
-                disabled_mailboxes = set(
-                    frappe.db.get_all(
-                        "Mailbox Settings",
-                        {"account": account, "disable_push_notification": 1},
-                        pluck="mailbox_id",
-                    )
-                ) | {
-                    m["id"]
-                    for m in mailboxes
-                    if m["role"] in ["sent", "drafts", "junk", "trash", "archive"]
-                    or m["name"] == SCREENER_MAILBOX_NAME
-                }
-                logger.debug("resolved-disabled-mailboxes", disabled_mailboxes=disabled_mailboxes)
+                    for message in messages:
+                        if not message["draft"] and not message["seen"] and read_reactions(message):
+                            reactions.append(message["id"])
+                            continue
+                        if message["id"] in own_unread:
+                            message["seen"] = 1
 
-                notify_candidates = []
-                mailboxes_to_reload = set()
+                        in_subscribed = [
+                            m["mailbox_id"]
+                            for m in message["mailboxes"]
+                            if m["mailbox_id"] in subscribed_mailboxes
+                        ]
+                        mailboxes_to_reload.update(in_subscribed)
 
-                for message in messages:
-                    if message["draft"] or message["seen"]:
-                        continue
-
-                    mailbox_id = None
-                    is_candidate = False
-
-                    for mailbox in message["mailboxes"]:
-                        if mailbox["mailbox_id"] not in subscribed_mailboxes:
+                        if message["draft"] or message["seen"]:
                             continue
 
-                        mailboxes_to_reload.add(mailbox["mailbox_id"])
+                        if mailbox_id := next(
+                            (m for m in in_subscribed if m not in disabled_mailboxes), None
+                        ):
+                            notify_candidates.append((mailbox_id, message))
 
-                        if not is_candidate and mailbox["mailbox_id"] not in disabled_mailboxes:
-                            mailbox_id = mailbox["mailbox_id"]
-                            is_candidate = True
+                    logger.debug("computed-notify-candidates", notify_candidates_count=len(notify_candidates))
 
-                    if is_candidate:
-                        notify_candidates.append((mailbox_id, message))
+                    pn = PushNotification("mail")
 
-                logger.debug("computed-notify-candidates", notify_candidates_count=len(notify_candidates))
+                    if pn.is_enabled():
+                        try:
+                            from suite.mail.notify import notices
 
-                max_push_notifications = cint(get_config("max_push_notifications"))
-                recent_messages = notify_candidates[:max_push_notifications]
+                            inbox_ids = {m["id"] for m in mailboxes if m["role"] == "inbox"}
+                            chosen = notices(user, notify_candidates, inbox_ids)
+                            recent_messages = chosen[: cint(get_config("max_push_notifications"))]
+                            logger.info("sending-push-notifications", count=len(recent_messages))
 
-                logger.debug("capped-notify-candidates", recent_notify_candidates_count=len(recent_messages))
+                            url = frappe.utils.get_url()
+                            for mailbox_id, message, unknown_sender in recent_messages:
+                                subject = message["subject"] or _("[No subject]")
+                                if unknown_sender:
+                                    subject = _("Unknown sender: {0}").format(subject)
+                                preview = " ".join((message.get("preview") or "").split())
+                                pn.send_notification_to_user(
+                                    user,
+                                    message["from_name"] or message["from_email"],
+                                    f"{subject}\n{preview}" if preview else subject,
+                                    f"{url}/mail/account/{account}/mailbox/{mailbox_id}/{message['thread_id']}",
+                                    notification_icon(message["from_email"], message["from_name"]),
+                                )
+                        except Exception:
+                            log_mail_error(
+                                _("Failed to send new mail notifications"),
+                                frappe.get_traceback(with_context=True),
+                            )
+                    else:
+                        logger.debug("push-notifications-disabled")
 
-                pn = PushNotification("mail")
+                    if mailboxes_to_reload:
+                        found["new_mail_in"] = list(mailboxes_to_reload)
+                        _announce(user, account, "new_mail_created", found["new_mail_in"])
 
-                if pn.is_enabled():
-                    logger.info("sending-push-notifications", count=len(recent_messages))
+                    try:
+                        from suite.mail.reminders import wake_on_reply
 
-                    url = frappe.utils.get_url()
-                    for mailbox_id, message in recent_messages:
-                        pn.send_notification_to_user(
-                            user,
-                            message["from_name"] or message["from_email"],
-                            message["subject"] or _("[No subject]"),
-                            f"{url}/mail/account/{account}/mailbox/{mailbox_id}/{message['thread_id']}",
-                            f"{url}/assets/suite/mail/frontend/manifest/manifest-icon-192.maskable.png",
+                        wake_on_reply(account, messages)
+                    except Exception:
+                        log_mail_error(
+                            _("Failed to wake snoozed mail"), frappe.get_traceback(with_context=True)
                         )
-                else:
-                    logger.debug("push-notifications-disabled")
 
-                if mailboxes_to_reload:
-                    frappe.publish_realtime("new_mail_created", list(mailboxes_to_reload), user=user)
+                    if reactions:
+                        logger.info("marking-reactions-read", count=len(reactions))
+                        try_set_seen(account, reactions, True)
+                        found["changed"] = True
+                        _announce(user, account, "mail_changed")
 
-        if updated_ids := result.updated:
-            logger.info("messages-updated", count=len(updated_ids))
-            _remove_cached_messages(account, updated_ids)
+                    if own_unread:
+                        logger.info("marking-own-mail-read", count=len(own_unread))
+                        try_set_seen(account, list(own_unread), True)
+                        found["changed"] = True
+                        _announce(user, account, "mail_changed")
 
-        if destroyed_ids := result.destroyed:
-            logger.info("messages-deleted", count=len(destroyed_ids))
-            _remove_cached_messages(account, destroyed_ids)
+            if updated_ids := _patch_changed(account, _items_of(updated), result.updated):
+                logger.info("messages-updated", count=len(updated_ids))
 
-        if updated_ids or destroyed_ids:
-            # Read, moved or deleted on another device: no new mail, but the lists this user has
-            # open elsewhere are stale.
-            frappe.publish_realtime("mail_changed", user=user)
+            if destroyed_ids := result.destroyed:
+                logger.info("messages-deleted", count=len(destroyed_ids))
+                _remove_cached_messages(account, destroyed_ids, is_destroyed=True)
 
-        new_state = result.new_state
+            if updated_ids or destroyed_ids:
+                found["changed"] = True
+                _announce(user, account, "mail_changed")
 
-        ctx["new_state"] = new_state
-        logger.debug("updating-email-sync-state")
+            ctx["new_state"] = result.new_state
+            logger.debug("updating-email-sync-state")
+            if update_sync_state(account, type="email", state=result.new_state, since=since) is False:
+                logger.info("email-sync-state-moved-on")
+                break
 
-        update_sync_state(account, type="email", state=new_state)
-
-        if result.has_more_changes:
+            if not result.has_more_changes:
+                break
             logger.debug("more-changes-to-fetch")
-            ctx.pop("current_state", None)
-            ctx.pop("email_state", None)
-            ctx.pop("new_state", None)
-
-            fetch_changes(user, account, ctx=ctx)
+            since = result.new_state
 
     except Exception:
         logger.error("fetch-changes-failed")
-        log_mail_error(
-            _("Failed to fetch changes"),
-            frappe.get_traceback(with_context=True),
-        )
+        raise
+
+    return found
 
 
 def locked_fetch_changes(
     user: str, account: str, email_state: str | None, lock_id: str, ctx: dict | None = None
 ) -> None:
-    """Fetch changes for the specified account with a lock to prevent concurrent execution."""
+    """Fetch changes for the specified account with a lock to prevent concurrent execution.
+
+    A failure is logged and swallowed, as a push wants: the next push tries again.
+    """
 
     ctx = ctx or {}
     logger = get_push_logger(ctx)
@@ -1703,9 +2282,34 @@ def locked_fetch_changes(
     try:
         logger.debug("starting-fetch-changes")
         fetch_changes(user, account, email_state, ctx=ctx)
+    except Exception:
+        log_mail_error(_("Failed to fetch changes"), frappe.get_traceback(with_context=True))
     finally:
         logger.debug("releasing-fetch-changes-lock")
-        release_lock(f"fetch_changes:{user}:{account}", lock_id)
+        release_lock(_fetch_changes_lock(user, account), lock_id)
+
+
+def sync_account_changes(user: str, account: str) -> ListChanges:
+    """Fetch the account's changes now, as a push would, unless a fetch is already under way.
+
+    Push needs the mail server to reach this site over HTTPS, and where it can't, nothing told the
+    lists that mail arrived or changed elsewhere. The client asks for this while it is looked at, and
+    the changes reach every open tab the way a push's do, as `new_mail_created` and `mail_changed`.
+    Run in the request rather than queued: with nothing new it is one Email/changes call. What it
+    found is returned too, for the tab that asked, which hears it even with its socket down.
+
+    A failure is raised, to a caller that answers someone who can wait and ask again.
+    """
+
+    lockname = _fetch_changes_lock(user, account)
+    identifier = acquire_lock(lockname, acquire_timeout=0)
+    if not identifier:
+        return no_list_changes()
+
+    try:
+        return fetch_changes(user, account, ctx={"source": "sync"})
+    finally:
+        release_lock(lockname, identifier)
 
 
 def enqueue_fetch_changes(
@@ -1718,7 +2322,7 @@ def enqueue_fetch_changes(
 
     logger.debug("enqueueing-fetch-changes")
 
-    lockname = f"fetch_changes:{user}:{account}"
+    lockname = _fetch_changes_lock(user, account)
     identifier = acquire_lock(lockname, acquire_timeout=0)
 
     if not identifier:

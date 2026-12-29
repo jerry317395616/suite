@@ -10,9 +10,11 @@ from frappe.model.document import Document
 from frappe.utils import (
     add_to_date,
     cint,
+    escape_html,
     flt,
     get_datetime,
     get_url,
+    get_user_display_id,
     now,
     now_datetime,
     random_string,
@@ -20,19 +22,18 @@ from frappe.utils import (
     validate_email_address,
 )
 
-from suite.mail.directory import account_exists, create_account, delete_account_by_email, get_domains
-from suite.mail.suite_cloud import SuiteCloudUnavailableError
+from suite.mail import mailroom
+from suite.mail.account_setup import InvitationClosed, setup_stage
+from suite.mail.directory import get_domains
 from suite.mail.utils import is_jmap_server_configured, log_mail_error
 from suite.mail.utils.logger import log_admin_action
 from suite.mail.utils.validation import is_subaddressed_email
 from suite.suite_core import suite_email
-from suite.suite_core.utils import is_suite_cloud_configured
 from suite.utils import execute_with_logging, generate_otp
 from suite.utils.user import is_suite_admin, is_system_manager
 
-# How long a signup OTP stays valid. Only its hash is kept (in cache); the code itself
-# travels by email and is never stored.
 OTP_TTL_SECONDS = 10 * 60
+PLACEHOLDER_DOMAIN = "identity.test"
 
 
 def _lines(value: str | None) -> list[str]:
@@ -61,20 +62,22 @@ class MailAccountRequest(Document):
         backup_email: DF.Data
         disable_receiving: DF.Check
         expires_at: DF.Datetime | None
+        first_name: DF.Data | None
         groups: DF.SmallText | None
         invited_by: DF.Link | None
         ip_address: DF.Data | None
         is_admin: DF.Check
         is_verified: DF.Check
+        last_name: DF.Data | None
+        locale: DF.Data | None
         mailing_lists: DF.SmallText | None
         quota_gb: DF.Float
         request_key: DF.Data | None
         roles: DF.SmallText | None
         send_invite: DF.Check
+        time_zone: DF.Data | None
     # end: auto-generated types
 
-    # The freshly generated signup OTP, stashed by `set_otp` for the very next
-    # `send_verification_email` on this instance - it only ever travels by email.
     _signup_otp: str | None = None
 
     def autoname(self) -> None:
@@ -108,14 +111,12 @@ class MailAccountRequest(Document):
 
         return _lines(self.mailing_lists)
 
-    @property
-    def _quota_gb(self) -> float | None:
-        """The quota to create the account with; None leaves the mailbox unlimited."""
-
-        return flt(self.quota_gb) or None
-
     def before_insert(self) -> None:
-        is_suite_cloud_configured(raise_exception=True)
+        mailroom.is_configured(raise_exception=True)
+        if not self.flags.self_signup:
+            from suite.suite_core.administration import require_admin
+
+            require_admin()
         self.validate_backup_email()
         self.set_request_key()
         self.set_expires_at()
@@ -125,6 +126,10 @@ class MailAccountRequest(Document):
         self.validate_aliases()
         self.validate_groups()
         self.validate_mailing_lists()
+        from suite.suite_core.storage import state
+
+        _doc, policy, _measurements = state()
+        self.combined_cap_bytes = policy.get("default_cap") or 0
 
     def after_insert(self) -> None:
         if self.send_invite:
@@ -134,10 +139,47 @@ class MailAccountRequest(Document):
         """Validates the backup email."""
 
         if not self.backup_email:
-            frappe.throw(_("Backup Email is required."))
+            if self.send_invite or self.flags.self_signup:
+                frappe.throw(_("A separate contact email is required for invitations."))
+            return
 
         self.backup_email = self.backup_email.strip().lower()
-        validate_email_address(self.backup_email, throw=True)
+        if (
+            any(ch in self.backup_email for ch in ',;\r\n<>"')
+            or any(ch.isspace() for ch in self.backup_email)
+            or validate_email_address(self.backup_email, throw=True) != self.backup_email
+        ):
+            frappe.throw(
+                _("{0} is not a valid Email Address").format(escape_html(self.backup_email)),
+                frappe.InvalidEmailAddressError,
+            )
+        if self.backup_email == (self.account or "").strip().lower():
+            frappe.throw(
+                _("Send the invitation to an existing contact address, not the new business account.")
+            )
+
+    def validate(self) -> None:
+        self.validate_backup_email()
+        self.validate_suite_user()
+        if self.expires_at and get_datetime(self.expires_at) > add_to_date(now_datetime(), days=7):
+            frappe.throw(_("Invitation links cannot remain valid for more than seven days"))
+        if not self.is_new() and (self.has_value_changed("account") or self.has_value_changed("is_admin")):
+            from suite.suite_core.administration import require_admin
+
+            require_admin()
+            if self.is_verified:
+                frappe.throw(_("Completed invitation identity cannot be changed"))
+            self.set_request_key()
+            self.expires_at = add_to_date(now_datetime(), days=7)
+            self.validate_account()
+        elif not self.is_new() and self.has_value_changed("expires_at"):
+            previous = self.get_doc_before_save()
+            if (
+                previous
+                and previous.expires_at
+                and get_datetime(self.expires_at) > get_datetime(previous.expires_at)
+            ):
+                self.set_request_key()
 
     def set_request_key(self) -> None:
         """Sets a random key for the request.
@@ -153,7 +195,7 @@ class MailAccountRequest(Document):
         """Sets the expiry date of the account request."""
 
         if not self.expires_at:
-            self.expires_at = add_to_date(now(), days=1)
+            self.expires_at = add_to_date(now(), days=7)
 
     def set_ip_address(self) -> None:
         """Sets the IP address of the request."""
@@ -175,6 +217,14 @@ class MailAccountRequest(Document):
         else:
             self.invited_by = user
 
+    def validate_suite_user(self) -> None:
+        """Only account creation links a user: it replaces the linked user's backup email and password."""
+
+        previous = self.get_doc_before_save()
+        linked = previous.suite_user if previous else None
+        if (self.suite_user or None) != (linked or None) and not self.flags.get("ignore_permissions"):
+            frappe.throw(_("The Suite user is set when the account is created"), frappe.PermissionError)
+
     def validate_account(self) -> None:
         """Validates the primary account email."""
 
@@ -182,8 +232,11 @@ class MailAccountRequest(Document):
         validate_email_address(self.account, throw=True)
         is_subaddressed_email(self.account, raise_exception=True)
 
-        if frappe.db.exists("User", {"email": self.account}):
-            frappe.throw(_("User with email {0} already exists.").format(frappe.bold(self.account)))
+        claim = frappe.db.get_value("User Settings", {"username": self.account}, "user")
+        if claim and claim != self.suite_user:
+            frappe.throw(_("This business address is already assigned to a Suite user"))
+        if frappe.db.exists("Suite Account State", {"account": self.account, "status": "Deletion failed"}):
+            frappe.throw(_("Finish the failed Mail deletion before reusing this address"))
 
     def validate_aliases(self) -> None:
         """Validates the additional email aliases and normalizes them.
@@ -249,7 +302,7 @@ class MailAccountRequest(Document):
         """Forbids action if the request has expired."""
 
         if self.is_expired:
-            frappe.throw(_("This request has expired. Please create a new one."))
+            frappe.throw(_("This request has expired. Please create a new one."), InvitationClosed)
 
     def set_otp(self) -> None:
         """Generates a fresh signup OTP, caching only its hash (see `verify_otp`).
@@ -266,15 +319,37 @@ class MailAccountRequest(Document):
         )
         self._signup_otp = otp
 
-    @frappe.whitelist()
+    @property
+    def invitation(self) -> dict[str, str]:
+        """Who is inviting: the organisation's name and logo (Suite Settings) and the inviter's name.
+
+        Administrator is a recovery identity, not a person: Suite Cloud invites a new site's first
+        Admin as Administrator. Such an invitation names no inviter.
+        """
+
+        from suite.api.account import get_workspace
+
+        inviter = "" if self.invited_by == "Administrator" else self.invited_by or ""
+        return {
+            **get_workspace(),
+            "invited_by_name": frappe.utils.get_fullname(inviter) if inviter else "",
+            "invited_by_image": frappe.db.get_value("User", inviter, "user_image") if inviter else None,
+            "invited_by_email": (
+                frappe.db.get_value("User Settings", {"user": inviter}, "username")
+                or frappe.utils.get_email_address(inviter)
+                or ""
+                if inviter
+                else ""
+            ),
+        }
+
+    @frappe.whitelist(methods=["POST"])
     def send_verification_email(self) -> None:
         """Send verification email to the user."""
 
         self.validate_expired()
         self.validate_backup_email()
 
-        # A freshly generated OTP (see set_otp) takes precedence over the invite link:
-        # the caller is walking the code-verification flow, not the signup-link flow.
         if self._signup_otp:
             self._send_otp_email()
         elif self.invited_by:
@@ -302,51 +377,91 @@ class MailAccountRequest(Document):
         self._signup_otp = None
 
     def _send_invite_email(self) -> None:
-        """Emails the invite link to the backup email."""
+        """Emails the invite link to the backup email, in the organisation's name."""
 
-        link = get_url("/mail/signup/" + self.request_key)
+        invitation = self.invitation
+        workspace, inviter = invitation["workspace_name"], invitation["invited_by_name"]
+        if inviter:
+            heading = (
+                _("{0} invited you to join {1} on Suite").format(inviter, workspace)
+                if workspace
+                else _("{0} invited you to join Suite").format(inviter)
+            )
+        else:
+            heading = (
+                _("You are invited to join {0} on Suite").format(workspace)
+                if workspace
+                else _("You are invited to join Suite")
+            )
+        link = get_url("/join/" + self.request_key)
         suite_email.send(
             "account-invite",
             self.backup_email,
-            {"inviter": self.invited_by, "link": link},
+            {
+                "inviter": self.invited_by and get_user_display_id(self.invited_by),
+                "link": link,
+                "invited_by_name": inviter,
+                "workspace_name": workspace,
+                "workspace_logo": get_url(invitation["workspace_logo"])
+                if invitation["workspace_logo"]
+                else "",
+            },
             local={
-                "subject": _("You have been invited by {0} to join Frappe Mail").format(self.invited_by),
-                "template": "generic",
+                "subject": heading,
+                "template": "account_invitation",
                 "args": {
-                    "title": _("You have been invited by {0} to join Frappe Mail.").format(self.invited_by),
-                    "description": _("Please confirm your email address by clicking the button below."),
-                    "button": _("Verify Account"),
+                    "workspace_name": workspace,
+                    "logo_embed": invitation["workspace_logo"] or suite_email.SUITE_MARK,
+                    "heading": heading,
+                    "description": _(
+                        "Accept the invitation to set up your {0} account with your own name and password."
+                    ).format(self.account),
+                    "button": _("Accept invitation"),
                     "link": link,
+                    "note": _("If you did not expect this invitation, you can ignore this email."),
+                    "footer": _("Sent by Suite on behalf of {0}.").format(workspace or inviter),
                 },
             },
         )
         frappe.msgprint(_("Verification email sent successfully."), indicator="green", alert=True)
 
-        # Sending an invite link is worth recording, but only when an administrator did it: the
-        # signup OTP flow reaches this as Guest and is not part of the admin trail.
         if is_suite_admin(frappe.session.user) or is_system_manager(frappe.session.user):
             log_admin_action("send invite email", self.account)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def force_verify_and_create_account(
         self,
         first_name: str,
         last_name: str | None,
-        password: str,
+        password: str | None = None,
         locale: str | None = None,
         time_zone: str | None = None,
-    ) -> None:
+    ) -> dict:
         """Force verify and create account for invited user."""
 
-        user = frappe.session.user
-        if not is_system_manager(user) and not is_suite_admin(user):
-            frappe.throw(_("You are not authorized to perform this action."))
+        from suite.suite_core.administration import require_admin
 
+        require_admin()
+
+        import secrets
+
+        from suite.suite_core.administration import issue_temporary_password
+        from suite.suite_core.storage import state
+
+        state(lock=True)
+        frappe.db.get_value("Mail Account Request", self.name, "name", for_update=True)
+        self.reload()
         if self.is_verified:
-            frappe.throw(_("This account request is already verified."))
-
-        self.db_set("is_verified", 1)
-        self.create_account(first_name, last_name, password, locale, time_zone)
+            frappe.throw(
+                _("This account request is already completed. Replace its temporary password instead.")
+            )
+        if self.is_expired:
+            self.set_request_key()
+            self.expires_at = add_to_date(now_datetime(), days=7)
+        self.is_verified = 1
+        self.create_account(first_name, last_name, secrets.token_urlsafe(48), locale, time_zone)
+        self.save(ignore_permissions=True)
+        return issue_temporary_password(self.suite_user)
 
     def create_account(
         self,
@@ -370,96 +485,66 @@ class MailAccountRequest(Document):
 
         self.validate_expired()
 
-        is_suite_cloud_configured(raise_exception=True)
-        # The account is created through Suite Cloud, then its credentials are checked against the
-        # JMAP server on save; without one that would fail halfway and undo the creation.
+        mailroom.is_configured(raise_exception=True)
         is_jmap_server_configured(raise_exception=True)
+        from suite.mail.account_lifecycle import invalidate_measurements, provision
+        from suite.suite_core.account_state import read, write
+
         self.validate_account()
-
-        account = self._create_cluster_account(password, first_name, last_name, locale, time_zone)
-        app_password = account["app_password"]
-
-        # Steps 3 and 4 happen on this site, outside the cluster's transaction: if either fails, the
-        # cluster account is removed again so a retry does not run into "already exists".
-        try:
-            # Step - 3: Create User
-            user = execute_with_logging(
-                func=lambda: create_user(
-                    self.account,
+        identity = self.suite_user or self.account
+        if not self.suite_user and frappe.get_all(
+            "User", or_filters={"name": identity, "email": identity}, limit=1
+        ):
+            identity = f"suite-{self.name}@{PLACEHOLDER_DOMAIN}"
+        existing = read(identity)
+        with setup_stage("drive"):
+            if not self.suite_user or not frappe.db.exists("User", identity):
+                user = create_user(
+                    identity,
                     first_name,
                     last_name,
                     password,
                     ["Suite User", "Suite Admin"] if self.is_admin else ["Suite User"],
-                ),
-                title="Failed to create user",
-                user_message=_("Failed to create user, check error log for details."),
-                module="Mail",
-            )
+                )
+                if time_zone:
+                    frappe.db.set_value("User", user, "time_zone", time_zone)
+            else:
+                user = identity
+            from suite import drive
 
-            # Step - 4: Update User Settings
-            execute_with_logging(
-                func=lambda: self._update_user_settings(user, app_password),
-                title="Failed to update user settings",
-                user_message=_("Failed to update user settings, check error log for details."),
-                module="Mail",
-            )
-        except Exception:
-            self._discard_cluster_account()
-            raise
+            if not drive.ensure_personal_root(user):
+                frappe.throw(_("The personal Drive could not be created"))
+        self.suite_user = user
+        self.db_set("suite_user", user)
+        if not existing:
+            from suite.suite_core.storage import initialize_user_limit
 
-        # Step - 5: Create Push Subscription
+            initialize_user_limit(user, cap=self.combined_cap_bytes or None, use_default=False)
+        write(user, account=self.account, operation=self.name, status="Setup failed")
+        with setup_stage("mailbox"):
+            provision(
+                user,
+                self.account,
+                operation=self.name,
+                display_name=f"{first_name} {last_name}" if last_name else first_name,
+                aliases=self._aliases,
+                groups=self._surviving("mail.groups.list_groups", self._groups),
+                mailing_lists=self._surviving("mail.mailing_lists.list_mailing_lists", self._mailing_lists),
+                locale=locale,
+                time_zone=time_zone,
+                disable_receiving=bool(self.disable_receiving),
+            )
+        with setup_stage("account"):
+            settings = frappe.get_doc("User Settings", {"user": user})
+            frappe.db.set_value("User Settings", settings.name, "backup_email", self.backup_email)
+            write(user, status="Active", must_change_password=0, temporary_expires_at=None)
+        invalidate_measurements(user, self.account)
         if frappe.utils.get_url().startswith("https"):
             execute_with_logging(
                 func=lambda: self._create_push_subscription(user),
                 title="Failed to create push subscription",
                 module="Mail",
             )
-
-    def _create_cluster_account(self, password, first_name, last_name, locale, time_zone) -> dict:
-        # Steps 1 and 2: the account, its aliases, group and list memberships and a Suite app
-        # password are created on the cluster through Suite Cloud in one call.
-        def create() -> dict:
-            # Looked up before the creation: a failure here has made nothing to clean up.
-            groups = self._surviving("mail.groups.list_groups", self._groups)
-            mailing_lists = self._surviving("mail.mailing_lists.list_mailing_lists", self._mailing_lists)
-            # A mailbox can outlive its user on this site. Refusing it here is what lets the cleanup
-            # below trust that whatever holds the address after a timeout is this attempt's own.
-            if account_exists(self.account):
-                frappe.throw(_("A mail account {0} already exists.").format(frappe.bold(self.account)))
-
-            try:
-                account = create_account(
-                    email=self.account,
-                    password=password,
-                    display_name=f"{first_name} {last_name}" if last_name else first_name,
-                    aliases=self._aliases,
-                    groups=groups,
-                    mailing_lists=mailing_lists,
-                    disk_quota_gb=self._quota_gb,
-                    locale=locale,
-                    time_zone=time_zone,
-                    disable_receiving=bool(self.disable_receiving),
-                )
-            except SuiteCloudUnavailableError:
-                # A timeout after Suite Cloud created the account would leave a mailbox nobody owns
-                # and make every retry meet "already exists"; the delete tolerates "not found".
-                # Caught in here: execute_with_logging rethrows everything as a plain validation error.
-                self._discard_cluster_account()
-                raise
-
-            if self.disable_receiving and not account.get("disable_receiving"):
-                # A Suite Cloud older than the option drops it unseen and hands back an ordinary
-                # mailbox, which would take the very mail this account was asked not to receive.
-                self._discard_cluster_account()
-                frappe.throw(_("Suite Cloud cannot create accounts with receiving disabled yet."))
-            return account
-
-        return execute_with_logging(
-            func=create,
-            title="Failed to create the mail account",
-            user_message=_("Failed to create the mail account, check error log for details."),
-            module="Mail",
-        )
 
     def _surviving(self, method: str, wanted: list[str]) -> list[str]:
         """The groups or lists named at invite time that still exist.
@@ -480,26 +565,6 @@ class MailAccountRequest(Document):
                 message=", ".join(missing),
             )
         return [address for address in wanted if address.lower() in existing]
-
-    def _discard_cluster_account(self) -> None:
-        """Best effort: a failure here is logged, the original error is what the caller sees."""
-
-        try:
-            delete_account_by_email(self.account)
-        except Exception:
-            log_mail_error(
-                title=f"Failed to remove the cluster account {self.account} after a failed creation",
-                message=frappe.get_traceback(),
-            )
-
-    def _update_user_settings(self, user: str, app_password: str) -> None:
-        """Updates the user settings with the app password and backup email."""
-
-        user_settings = frappe.get_doc("User Settings", {"user": user})
-        user_settings.username = self.account
-        user_settings.app_password = app_password
-        user_settings.backup_email = self.backup_email
-        user_settings.save(ignore_permissions=True)
 
     def _create_push_subscription(self, user: str) -> None:
         """Creates a push subscription for the user."""
@@ -526,7 +591,6 @@ def create_user(
     user.last_name = last_name
     user.username = email
     user.email = email
-    user.owner = email
     user.send_welcome_email = 0
     if roles:
         user.append_roles(*roles)

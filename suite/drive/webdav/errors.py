@@ -4,11 +4,13 @@ This module must not import other webdav modules (everything imports it).
 The tiny <D:error> bodies are built by hand so no XML library is needed here.
 """
 
-from contextlib import contextmanager
 from xml.sax.saxutils import escape
 
 import frappe
+from werkzeug.exceptions import HTTPException
 from werkzeug.wrappers import Response
+
+BASIC_CHALLENGE = 'Basic realm="Frappe Drive", charset="UTF-8"'
 
 
 class DAVError(Exception):
@@ -25,7 +27,6 @@ class DAVError(Exception):
         super().__init__(message)
         self.message = message
         self.headers = headers or {}
-        # DAV: precondition/postcondition element for the <D:error> body (RFC 4918 §16)
         self.condition = condition
         self.condition_href = condition_href
 
@@ -36,6 +37,10 @@ class BadRequest(DAVError):
 
 class AuthRequired(DAVError):
     status = 401
+
+    def __init__(self, message: str = "", **kwargs):
+        super().__init__(message, **kwargs)
+        self.headers.setdefault("WWW-Authenticate", BASIC_CHALLENGE)
 
 
 class Forbidden(DAVError):
@@ -62,6 +67,10 @@ class UnsupportedMediaType(DAVError):
     status = 415
 
 
+class RangeNotSatisfiable(DAVError):
+    status = 416
+
+
 class Locked(DAVError):
     status = 423
 
@@ -77,6 +86,10 @@ class Locked(DAVError):
 
 class BadGateway(DAVError):
     status = 502
+
+
+class PayloadTooLarge(DAVError):
+    status = 413
 
 
 class InsufficientStorage(DAVError):
@@ -101,10 +114,31 @@ def to_response(error: DAVError) -> Response:
     return response
 
 
+_HTTP_STATUS_ERRORS: dict[int, type[DAVError]] = {
+    400: BadRequest,
+    401: AuthRequired,
+    403: Forbidden,
+    404: NotFoundError,
+    405: MethodNotAllowed,
+    409: Conflict,
+    412: PreconditionFailed,
+    415: UnsupportedMediaType,
+    416: RangeNotSatisfiable,
+    502: BadGateway,
+    507: InsufficientStorage,
+}
+
+_CARRIED_HEADERS = frozenset({"content-range", "allow", "retry-after", "www-authenticate"})
+
+
 def map_exception(exception: Exception) -> DAVError:
     """Fallback mapping for Drive/frappe exceptions a handler let escape."""
     if isinstance(exception, DAVError):
         return exception
+    if mapped := _drive_refusal(exception):
+        return mapped
+    if isinstance(exception, HTTPException):
+        return _framework_status(exception)
     if isinstance(exception, frappe.AuthenticationError):
         return AuthRequired(str(exception))
     if isinstance(exception, frappe.PermissionError):
@@ -116,13 +150,57 @@ def map_exception(exception: Exception) -> DAVError:
     return DAVError("Internal server error.")
 
 
-@contextmanager
-def quota_guard():
-    """validate_quota raises a bare ValueError; convert it to 507 Insufficient Storage."""
-    try:
-        yield
-    except ValueError as e:
-        raise InsufficientStorage(str(e)) from e
+def _framework_status(exception: HTTPException) -> DAVError:
+    """Map a framework HTTPException onto the DAV status it already names.
+
+    The byte path leaves through `frappe.storage.serve.stream_blob`, and that
+    is werkzeug's ground: `send_file` raises `RequestedRangeNotSatisfiable`
+    for a Range it will not serve, and `NotFound` when the blob's bytes are
+    gone from the driver. Both are answers, not faults. Without this branch
+    they fell to the generic 500 below, which also had the dispatcher write
+    and commit an Error Log row on every client retry.
+    """
+    factory = _HTTP_STATUS_ERRORS.get(exception.code or 500)
+    if factory is None:
+        return DAVError("Internal server error.")
+    headers = {name: value for name, value in exception.get_headers() if name.lower() in _CARRIED_HEADERS}
+    message = "Resource not found." if factory is NotFoundError else ""
+    return factory(message, headers=headers)
+
+
+def _drive_refusal(exception: Exception) -> DAVError | None:
+    """Map a Drive workflow refusal onto its DAV status.
+
+    Every one of these subclasses `frappe.ValidationError`, so without this the
+    generic branch below would answer 409 to all of them - including the one
+    refusal WebDAV is strictest about. §12.1: unreadable is always 404, never
+    403, so `DriveNotFound` has to be recognised before the family it belongs
+    to. The import is function-local because this module is the one every other
+    WebDAV module imports and it must stay cheap.
+    """
+    from suite.drive._core.errors import (
+        DriveConflict,
+        DriveError,
+        DriveForbidden,
+        DriveLinkExpired,
+        DriveLocked,
+        DriveNotFound,
+        DriveOverQuota,
+    )
+
+    if isinstance(exception, DriveNotFound):
+        return NotFoundError("Resource not found.")
+    if isinstance(exception, DriveForbidden):
+        return Forbidden("You do not have permission for this resource.")
+    if isinstance(exception, DriveOverQuota):
+        return InsufficientStorage(str(exception))
+    if isinstance(exception, DriveConflict):
+        return Conflict(str(exception))
+    if isinstance(exception, DriveLocked | DriveLinkExpired):
+        return Forbidden("You do not have permission for this resource.")
+    if isinstance(exception, DriveError):
+        return BadRequest(str(exception))
+    return None
 
 
 def _condition_body(condition: str, href: str | None) -> str:

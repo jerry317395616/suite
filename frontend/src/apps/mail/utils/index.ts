@@ -1,451 +1,594 @@
-import * as cheerio from 'cheerio'
-import { File, Paperclip } from 'lucide-vue-next'
 import { toast } from 'frappe-ui'
+import { watchEffect } from 'vue'
 
-import { FOLDER_ICON_MAP, SCREENER_MAILBOX_NAME } from '@/apps/mail/constants'
-import dayjs from '@/apps/mail/utils/dayjs'
-import { flattenMentions } from '@/apps/mail/utils/mentions'
-import { preserveEditorColors } from '@/apps/mail/utils/editorColors'
 import AudioIcon from '@/apps/mail/components/Icons/AudioIcon.vue'
 import ImageIcon from '@/apps/mail/components/Icons/ImageIcon.vue'
 import PDFIcon from '@/apps/mail/components/Icons/PDFIcon.vue'
 import VideoIcon from '@/apps/mail/components/Icons/VideoIcon.vue'
-
-import type { ComposeMailData, MailboxData, Recipient } from '@/apps/mail/types'
-
+import { FOLDER_ICON_CLASS_MAP, FOLDER_ICON_MAP } from '@/apps/mail/constants'
+import type { ComposeMailData, Mail, MailboxData, Recipient } from '@/apps/mail/types'
+import dayjs from '@/apps/mail/utils/dayjs'
+import {
+  forgetRemoval,
+  rememberRemoval,
+  sendRemoval,
+  type PendingRemoval,
+} from '@/apps/mail/utils/pendingRemovals'
+import { awaitRuns, claimRuns, offerRun, type Run } from '@/apps/mail/utils/runningActs'
+import { reportMutationError } from '@/platform/feedback'
+import { htmlText } from '@/platform/htmlText'
+import { translate as __ } from '@/platform/translation'
+import { TransportError } from '@/platform/transport'
 
 export const toTitleCase = (str: string) =>
-	str
-		?.toLowerCase()
-		.split(' ')
-		.map(function (word: string) {
-			return word.charAt(0).toUpperCase().concat(word.substr(1))
-		})
-		.join(' ') || ''
+  str
+    ?.toLowerCase()
+    .split(' ')
+    .map(function (word: string) {
+      return word.charAt(0).toUpperCase().concat(word.substr(1))
+    })
+    .join(' ') || ''
 
-// A quota or allotment in gigabytes as the dashboard prints it; unknown reads as a dash.
 export const formatGb = (gb?: number | null) =>
-	gb == null ? '—' : __('{0} GB', [String(Math.round(gb * 100) / 100)])
+  gb == null ? '—' : __('{0} GB', [String(Math.round(gb * 100) / 100)])
 
 export const formatBytes = (bytes: number) => {
-	if (!+bytes) return '0 Bytes'
+  if (!+bytes) return '0 Bytes'
 
-	const k = 1024
-	const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB']
+  const k = 1024
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB']
 
-	const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const i = Math.floor(Math.log(bytes) / Math.log(k))
 
-	return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`
 }
 
 export const raiseToast = (
-	message: string,
-	type = 'success',
-	action?: { label: string; onClick: () => void },
-	duration?: number,
-	// A toast can carry two buttons: `action` is the urgent one, `secondaryAction` the aside. The
-	// second is sonner's `cancel` slot — named for its usual job, but it is just a second button, and
-	// frappe-ui already styles it (ToastProvider's `cancelButton`). Sonner dismisses the toast when
-	// it is pressed, which suits anything that navigates away.
-	secondaryAction?: { label: string; onClick: () => void },
+  message: string,
+  type = 'success',
+  action?: { label: string; onClick: () => void },
+  duration?: number,
+  secondaryAction?: { label: string; onClick: () => void },
 ) => {
-	if (type === 'success')
-		return toast.success(
-			message,
-			action || duration || secondaryAction
-				? {
-						action,
-						duration,
-						cancel: secondaryAction,
-						// frappe-ui styles the two slots for being alone: the action carries `ml-auto` to
-						// sit against the right edge, and the cancel — never used until now — never got
-						// the action's shape. With both present that reads as one button by the message
-						// and another across the toast, in two different styles. Overridden per toast
-						// (sonner merges these over the provider's) so the pair sits together, matching:
-						// the cancel takes the auto margin for both, the action gives its up.
-						...(action && secondaryAction
-							? {
-									classes: {
-										cancelButton:
-											'!ml-auto mr-1 h-7 shrink-0 rounded-4 bg-transparent !transition-colors',
-										actionButton: '!ml-0',
-									},
-								}
-							: {}),
-					}
-				: undefined,
-		)
+  if (type === 'success') {
+    const options: NonNullable<Parameters<typeof toast.success>[1]> = {
+      action,
+      duration,
+      cancel: secondaryAction,
+    }
+    if (action && secondaryAction) {
+      options.classes = {
+        cancelButton: '!ml-auto mr-1 h-7 shrink-0 rounded-4 bg-transparent !transition-colors',
+        actionButton: '!ml-0',
+      }
+    }
+    return toast.success(message, action || duration || secondaryAction ? options : undefined)
+  }
 
-	const div = document.createElement('div')
-	div.innerHTML = message
-	// strip html tags
-	const text =
-		div.textContent || div.innerText || __('Failed to perform action. Please try again later.')
-	toast.error(text)
+  toast.error(htmlText(message) || __('Could not perform the action. Try again later.'))
 }
 
-export const raisePromiseToast = (
-	action: () => Promise<unknown>,
-	loading: string,
-	success: string,
-	undoAction?: () => void,
-) => {
-	toast.dismiss()
-
-	const error = __('Action failed. Please try again later.')
-
-	if (undoAction)
-		return toast.promise(action(), {
-			loading,
-			success: {
-				message: success,
-				action: { label: __('Undo'), onClick: () => undoAction() },
-			},
-			error,
-		})
-
-	toast.promise(action(), { loading, success, error })
+export function raiseError(error: unknown): void {
+  if (typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError')
+    return
+  const cause =
+    error instanceof Error
+      ? error
+      : new Error(
+          typeof error === 'object' &&
+            error !== null &&
+            'message' in error &&
+            typeof error.message === 'string'
+            ? error.message
+            : typeof error === 'string'
+              ? error
+              : __('Could not complete the action. Try again later.'),
+        )
+  reportMutationError(
+    (cause instanceof TransportError && cause.type !== 'NetworkError') ||
+      (typeof error === 'object' && error !== null && 'messages' in error)
+      ? cause
+      : new Error(__('Could not complete the action')),
+  )
 }
 
-// Toast for an OPTIMISTIC action: the UI has already updated, so show the success message (with an
-// optional Undo) immediately — no "…ing" loading phase. If the (already in-flight) request fails, the
-// caller rolls the UI back; this only swaps the confirmation for an error toast.
-export const raiseOptimisticToast = (
-	forward: Promise<unknown>,
-	success: string,
-	undoAction?: () => void,
+export const raisePromiseToast = async (
+  action: () => Promise<unknown>,
+  loading: string,
+  success: string,
+  undoAction?: () => void,
 ) => {
-	toast.dismiss()
-	const id = toast.success(
-		success,
-		undoAction ? { action: { label: __('Undo'), onClick: () => undoAction() } } : undefined,
-	)
-	forward.catch(() => {
-		toast.dismiss(id)
-		raiseToast(__('Action failed. Please try again later.'), 'error')
-	})
+  endSlowToast()
+  toast.dismiss()
+  const id = toast.loading(loading)
+  try {
+    const result = await action()
+    toast.dismiss(id)
+    toast.success(
+      success,
+      undoAction ? { action: { label: __('Undo'), onClick: undoAction } } : undefined,
+    )
+    return result
+  } catch (error) {
+    toast.dismiss(id)
+    raiseError(error)
+  }
+}
+
+export const afterLanding = (forward: Promise<unknown>, undo: () => void) => () =>
+  void forward.then(undo, () => {})
+
+let undoing: Promise<unknown> = Promise.resolve()
+
+export const undoOnClick =
+  (
+    forward: Promise<unknown>,
+    restore: (inverted: Promise<void>) => void,
+    inverse: () => Promise<unknown>,
+  ) =>
+  () => {
+    const inverted = forward.then(
+      () => inverse().then(() => {}),
+      () => {},
+    )
+    undoing = Promise.all([undoing, inverted.catch(() => {})])
+    restore(inverted)
+  }
+
+export const afterUndos = { after: () => undoing }
+
+export type ToastTiming<T = unknown> =
+  { onClick: string } | { onAnswer: string | ((result: T) => string) }
+
+const SLOW_MS = 1500
+export const BACKGROUND_OVER = 200
+
+const slowText = (runs: Run[]) => {
+  const total = runs.reduce((sum, run) => sum + run.total, 0)
+  const done = runs.reduce((sum, run) => sum + run.done, 0)
+  const undoing = runs.some((run) => run.phase === 'undoing')
+  if (!total) return undoing ? __('Putting back…') : __('Still working…')
+  const counts = [done.toLocaleString(), total.toLocaleString()]
+  return undoing
+    ? __('Putting back {0} of {1} messages…', counts)
+    : __('Updating {0} of {1} messages…', counts)
+}
+
+let endSlowToast = () => {}
+
+const whileSlow = (
+  replaces: () => string | number | undefined,
+  undoAction?: () => void,
+  delay = SLOW_MS,
+) => {
+  const runs = claimRuns()
+  if (runs.some((run) => run.total > BACKGROUND_OVER)) delay = 0
+  let id: string | number | undefined
+  let stopWatching = () => {}
+  let undone = false
+  const show = () => {
+    const action =
+      undoAction && !undone
+        ? {
+            label: __('Undo'),
+            onClick: (event: MouseEvent) => {
+              event.preventDefault()
+              undone = true
+              for (const run of runs) run.stop()
+              show()
+              undoAction()
+            },
+          }
+        : undefined
+    id = toast.loading(slowText(runs), { id, action, duration: Infinity })
+  }
+  let started = false
+  const start = () => {
+    if (started) return
+    started = true
+    const shown = replaces()
+    if (shown !== undefined) toast.dismiss(shown)
+    stopWatching = watchEffect(show)
+  }
+  let ended = false
+  const timer = setTimeout(start, delay)
+  awaitRuns((run) => {
+    runs.push(run)
+    if (ended || run.total <= BACKGROUND_OVER) return
+    clearTimeout(timer)
+    start()
+  })
+  const end = () => {
+    ended = true
+    clearTimeout(timer)
+    stopWatching()
+    if (id !== undefined) toast.dismiss(id)
+    if (endSlowToast === end) endSlowToast = () => {}
+    return { shown: id !== undefined, undone }
+  }
+  endSlowToast = end
+  return Object.assign(end, { immediate: delay === 0 })
+}
+
+export const raiseOptimisticToast = <T>(
+  forward: Promise<T>,
+  timing: ToastTiming<T>,
+  undoAction?: () => void,
+  refused: (error: unknown) => void = raiseError,
+) => {
+  endSlowToast()
+  toast.dismiss()
+  const options = undoAction ? { action: { label: __('Undo'), onClick: undoAction } } : undefined
+  if ('onClick' in timing) {
+    let shown: string | number | undefined
+    const end = whileSlow(() => shown, undoAction)
+    if (!end.immediate) shown = toast.success(timing.onClick, options)
+    void forward.then(
+      () => {
+        const slow = end()
+        if (slow.shown && !slow.undone) toast.success(timing.onClick, options)
+      },
+      (error) => {
+        end()
+        if (shown !== undefined) toast.dismiss(shown)
+        refused(error)
+      },
+    )
+    return
+  }
+  const { onAnswer } = timing
+  const end = whileSlow(() => undefined, undoAction)
+  void forward.then(
+    (result) => {
+      if (!end().undone)
+        toast.success(typeof onAnswer === 'string' ? onAnswer : onAnswer(result), options)
+    },
+    (error) => {
+      end()
+      refused(error)
+    },
+  )
+}
+
+export const raiseResumedToast = (
+  run: Run,
+  outcome: Promise<{ state: string }>,
+  undoAfter: () => Promise<unknown>,
+) => {
+  endSlowToast()
+  offerRun(run)
+  const end = whileSlow(
+    () => undefined,
+    () => {},
+    0,
+  )
+  void outcome.then(
+    ({ state }) => {
+      const { undone } = end()
+      if (undone || state === 'undone') return void toast.success(__('Changes undone'))
+      toast.success(__('{0} messages updated', [run.total.toLocaleString()]), {
+        action: {
+          label: __('Undo'),
+          onClick: () => raiseOptimisticToast(undoAfter(), { onClick: __('Changes undone') }),
+        },
+      })
+    },
+    (error) => {
+      end()
+      raiseError(error)
+    },
+  )
+}
+
+export const raisePerAccountToast = <T>(
+  settled: Promise<PromiseSettledResult<T>[]>,
+  timing: ToastTiming<T[]>,
+  undoAction: () => void,
+) => {
+  let someLanded = false
+  const forward = settled.then((results) => {
+    const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    someLanded = results.some((r) => r.status === 'fulfilled')
+    if (failure) throw failure.reason
+    return results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+  })
+  raiseOptimisticToast(forward, timing, undoAction, (error) => {
+    if (!someLanded) return raiseError(error)
+    toast.error(
+      (error instanceof TransportError &&
+      error.type !== 'NetworkError' &&
+      error.type !== 'AbortError'
+        ? __(error.message)
+        : null) || __('Could not complete the action'),
+      { action: { label: __('Undo'), onClick: undoAction } },
+    )
+  })
+}
+
+export const commitAfterUndo = ({
+  message,
+  removal,
+  restore,
+  onSent,
+  onFailed = raiseError,
+  undoSlot,
+}: {
+  message: string
+  removal: PendingRemoval
+  restore: () => void
+  onSent?: () => void
+  onFailed?: (error: unknown) => void
+  undoSlot?: { set: (action: () => void) => void; retire: (action: () => void) => void }
+}) => {
+  const remembered = rememberRemoval(removal)
+  let settled = false
+  const settle = (keep: boolean) => {
+    if (settled) return
+    settled = true
+    undoSlot?.retire(undo)
+    if (keep) {
+      forgetRemoval(remembered)
+      toast.dismiss(shown)
+      return restore()
+    }
+    void sendRemoval(removal)
+      .then(onSent, (error) => {
+        restore()
+        onFailed(error)
+      })
+      .finally(() => forgetRemoval(remembered))
+  }
+  const undo = () => settle(true)
+  toast.dismiss()
+  undoSlot?.set(undo)
+  const shown = toast.success(message, {
+    action: { label: __('Undo'), onClick: undo },
+    onAutoClose: () => settle(false),
+    onDismiss: () => settle(false),
+  })
 }
 
 export const copyToClipBoard = async (text: string) => {
-	try {
-		await navigator.clipboard.writeText(text)
-		raiseToast(__('Copied to clipboard.'))
-	} catch {
-		raiseToast(__('Failed to copy.'), 'error')
-	}
+  try {
+    await navigator.clipboard.writeText(text)
+    raiseToast(__('Copied to clipboard'))
+  } catch {
+    raiseToast(__('Could not copy'), 'error')
+  }
 }
 
-export const getGroupedRecipients = (
-	recipients: Recipient[],
-	formatToString = true,
-	showEmail = false,
-) => {
-	const to = []
-	const cc = []
-	const bcc = []
+export function getGroupedRecipients(
+  recipients: Recipient[],
+  formatToString: false,
+  showEmail?: boolean,
+): { to: Recipient[]; cc: Recipient[]; bcc: Recipient[] }
+export function getGroupedRecipients(
+  recipients: Recipient[],
+  formatToString?: true,
+  showEmail?: boolean,
+): { to: string; cc: string; bcc: string }
+export function getGroupedRecipients(
+  recipients: Recipient[],
+  formatToString = true,
+  showEmail = false,
+) {
+  const to = []
+  const cc = []
+  const bcc = []
 
-	for (const r of recipients) {
-		if (r.type === 'To') to.push(formatToString ? r : { ...r })
-		else if (r.type === 'Cc') cc.push(formatToString ? r : { ...r })
-		else if (r.type === 'Bcc') bcc.push(formatToString ? r : { ...r })
-	}
+  for (const r of recipients) {
+    if (r.type === 'To') to.push(formatToString ? r : { ...r })
+    else if (r.type === 'Cc') cc.push(formatToString ? r : { ...r })
+    else if (r.type === 'Bcc') bcc.push(formatToString ? r : { ...r })
+  }
 
-	if (!formatToString) return { to, cc, bcc }
+  if (!formatToString) return { to, cc, bcc }
 
-	const format = (list: Recipient[]) =>
-		list
-			?.map(({ display_name, email }) =>
-				showEmail && display_name ? `${display_name} <${email}>` : display_name || email,
-			)
-			.join(', ')
+  const format = (list: Recipient[]) =>
+    list
+      ?.map(({ display_name, email }) =>
+        showEmail && display_name ? `${display_name} <${email}>` : display_name || email,
+      )
+      .join(', ')
 
-	return {
-		to: format(to as Recipient[]),
-		cc: format(cc as Recipient[]),
-		bcc: format(bcc as Recipient[]),
-	}
+  return {
+    to: format(to),
+    cc: format(cc),
+    bcc: format(bcc),
+  }
 }
 
 export const getFormattedRecipients = (mailRecipients: Recipient[]) => {
-	const groupedRecipients = getGroupedRecipients(mailRecipients)
+  const groupedRecipients = getGroupedRecipients(mailRecipients)
 
-	let formattedRecipients = ''
-	if (groupedRecipients.to) formattedRecipients += __('To:') + ` ${groupedRecipients.to} `
-	if (groupedRecipients.cc) formattedRecipients += __('Cc:') + ` ${groupedRecipients.cc} `
-	if (groupedRecipients.bcc) formattedRecipients += __('Bcc:') + ` ${groupedRecipients.bcc} `
-	return formattedRecipients
+  let formattedRecipients = ''
+  if (groupedRecipients.to) formattedRecipients += __('To:') + ` ${groupedRecipients.to} `
+  if (groupedRecipients.cc) formattedRecipients += __('Cc:') + ` ${groupedRecipients.cc} `
+  if (groupedRecipients.bcc) formattedRecipients += __('Bcc:') + ` ${groupedRecipients.bcc} `
+  return formattedRecipients
 }
 
 export const getFormattedDate = (date: Date | string, omitDate = false) => {
-	const dateObj = dayjs(date)
-	const isCurrentYear = dateObj.year() === dayjs().year()
-	if (omitDate) return dateObj.format(isCurrentYear ? 'MMMM' : 'MMMM YYYY')
-	if (dateObj.isToday()) return __('Today')
-	if (dateObj.isYesterday()) return __('Yesterday')
-	return dateObj.format(isCurrentYear ? 'D MMMM' : 'D MMMM YYYY')
+  const dateObj = dayjs(date)
+  const isCurrentYear = dateObj.year() === dayjs().year()
+  if (omitDate) return dateObj.format(isCurrentYear ? 'MMMM' : 'MMMM YYYY')
+  if (dateObj.isToday()) return __('Today')
+  if (dateObj.isYesterday()) return __('Yesterday')
+  return dateObj.format(isCurrentYear ? 'D MMMM' : 'D MMMM YYYY')
 }
 
-export const getTheme = (
-	status: 'Draft' | 'Queued' | 'In Progress' | 'Completed' | 'Failed' | 'Cancelled',
-) => {
-	switch (status) {
-		case 'Draft':
-			return 'gray'
-		case 'Completed':
-			return 'green'
-		case 'Failed':
-		case 'Cancelled':
-			return 'red'
-		default:
-			return 'blue'
-	}
+export const getTheme = (status: string | null | undefined) => {
+  switch (status) {
+    case 'Draft':
+      return 'gray'
+    case 'Completed':
+      return 'green'
+    case 'Failed':
+    case 'Cancelled':
+      return 'red'
+    default:
+      return 'blue'
+  }
 }
 
 export const extractQuotedContent = (htmlBody?: string) => {
-	if (!htmlBody) return { quoted_content: '', html_body: '' }
+  if (!htmlBody) return { quoted_content: '', html_body: '' }
 
-	const parser = new DOMParser()
-	const doc = parser.parseFromString(htmlBody, 'text/html')
+  const parser = new DOMParser()
+  const doc = parser.parseFromString(htmlBody, 'text/html')
 
-	const topLevelDiv = Array.from(doc.body.children).find(
-		(el) =>
-			el.tagName.toLowerCase() === 'div' &&
-			(el.classList.contains('frappe_mail_quote') || el.classList.contains('frappe_mail_fwd')),
-	)
+  const topLevelDiv = Array.from(doc.body.children).find(
+    (el) =>
+      el.tagName.toLowerCase() === 'div' &&
+      (el.classList.contains('frappe_mail_quote') || el.classList.contains('frappe_mail_fwd')),
+  )
 
-	let quoted_content = ''
-	if (topLevelDiv) {
-		quoted_content = topLevelDiv.outerHTML
-		topLevelDiv.remove()
-	}
+  let quoted_content = ''
+  if (topLevelDiv) {
+    quoted_content = topLevelDiv.outerHTML
+    topLevelDiv.remove()
+  }
 
-	return { quoted_content, html_body: doc.body.innerHTML }
+  return { quoted_content, html_body: doc.body.innerHTML }
+}
+
+export const composeOfDraft = (mail: Mail): ComposeMailData => {
+  const { to, cc, bcc } = getGroupedRecipients(mail.recipients, false)
+  const asDraft = (recipients: Recipient[]) =>
+    recipients.map(({ email, display_name }) => ({
+      email,
+      display_name: display_name ?? undefined,
+    }))
+  return {
+    name: mail.name,
+    id: mail.id,
+    from_email: mail.from_email,
+    to: asDraft(to),
+    cc: asDraft(cc),
+    bcc: asDraft(bcc),
+    subject: mail.subject || '',
+    in_reply_to: mail.message_id,
+    in_reply_to_id: mail.id,
+    attachments: mail.attachments || [],
+    ...extractQuotedContent(mail.html_body),
+  }
 }
 
 export const isMac = navigator.platform.toUpperCase().includes('MAC')
 
 export const isOverlayPresent = () =>
-	!!document.querySelector(
-		'[role="dialog"]:not([role="alert"]), [role="alertdialog"], .modal-open, [data-state="open"]:not([data-reka-collection-item]), [data-attachment-viewer]',
-	)
+  !!document.querySelector(
+    '[role="dialog"]:not([role="alert"]), [role="alertdialog"], .modal-open, [data-state="open"]:not([data-reka-collection-item]), [data-attachment-viewer]',
+  )
 
 export const shouldIgnoreKeypress = (
-	e: KeyboardEvent,
-	allowCtrlAndMeta: boolean = false,
+  e: KeyboardEvent,
+  allowCtrlAndMeta: boolean = false,
 ): boolean => {
-	if (isOverlayPresent()) return true
+  if (isOverlayPresent()) return true
 
-	if (!allowCtrlAndMeta && (e.ctrlKey || e.metaKey)) return true
+  if (!allowCtrlAndMeta && (e.ctrlKey || e.metaKey)) return true
 
-	const target = e.target as HTMLElement
-	return (
-		(target.tagName === 'INPUT' && (target as HTMLInputElement).type !== 'checkbox') ||
-		target.tagName === 'TEXTAREA' ||
-		target.isContentEditable ||
-		e.altKey
-	)
+  const target = e.target
+  if (!(target instanceof HTMLElement)) return e.altKey
+  return (
+    (target instanceof HTMLInputElement && target.type !== 'checkbox') ||
+    target.tagName === 'TEXTAREA' ||
+    target.isContentEditable ||
+    e.altKey
+  )
 }
 
 export const isEmail = (s: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)
 
-// A domain entry, prefixed with @ (e.g. @example.com). Used by screening to trust/block a whole domain.
-// Mirrors the backend's DOMAIN_NAME_PATTERN: 1-63 char labels of letters/digits/hyphens (no leading or
-// trailing hyphen), joined by dots, at most 253 chars overall — so the Add button never enables a value
-// the API would reject.
 const isDomain = (s: string) =>
-	/^@(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$/.test(s)
+  /^@(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$/.test(s)
 
-// A screened value: either a full email address or a whole domain (@example.com).
 export const isEmailOrDomain = (s: string) => isEmail(s) || isDomain(s)
 
-// Whether `email` is covered by the screened value `value` — either an exact address match, or a
-// '@domain' entry (@example.com) that matches every sender from that domain. Case-insensitive, mirroring
-// the backend's sieve matching so a sender from an accepted/blocked domain is treated consistently.
 export const matchesScreenedValue = (email: string, value: string) => {
-	const normalizedEmail = (email ?? '').trim().toLowerCase()
-	const normalizedValue = (value ?? '').trim().toLowerCase()
-	if (!normalizedEmail || !normalizedValue) return false
+  const normalizedEmail = (email ?? '').trim().toLowerCase()
+  const normalizedValue = (value ?? '').trim().toLowerCase()
+  if (!normalizedEmail || !normalizedValue) return false
 
-	if (normalizedValue.startsWith('@')) {
-		return normalizedEmail.split('@').pop() === normalizedValue.slice(1)
-	}
+  if (normalizedValue.startsWith('@')) {
+    const domain = normalizedValue.slice(1)
+    const host = normalizedEmail.split('@').pop() ?? ''
+    return !!domain && (host === domain || host.endsWith(`.${domain}`))
+  }
 
-	return normalizedEmail === normalizedValue
-}
-
-// An externally-hosted reference (http/https or protocol-relative //). cid: (inline attachments) and
-// data: URIs are part of the message, so they're never remote.
-const REMOTE_URL = /^\s*(?:https?:)?\/\//i
-const REMOTE_CSS_URL = /url\(\s*['"]?(?:https?:)?\/\//i
-
-// Inspect the HTML for externally-hosted assets via the DOM (one parse): counts remote <img>, and flags
-// whether any remote asset is present at all — a remote <img>, or a remote url(...) in an inline style or
-// <style> block (background images, fonts). Used to decide the "images blocked" banner and its count.
-export const analyzeRemoteAssets = (html?: string): { images: number; hasRemote: boolean } => {
-	if (!html) return { images: 0, hasRemote: false }
-
-	const doc = new DOMParser().parseFromString(html, 'text/html')
-
-	const images = Array.from(doc.querySelectorAll('img')).filter((img) =>
-		REMOTE_URL.test(img.getAttribute('src') || ''),
-	).length
-
-	const hasRemoteCss =
-		Array.from(doc.querySelectorAll('[style]')).some((el) =>
-			REMOTE_CSS_URL.test(el.getAttribute('style') || ''),
-		) ||
-		Array.from(doc.querySelectorAll('style')).some((el) =>
-			REMOTE_CSS_URL.test(el.textContent || ''),
-		)
-
-	return { images, hasRemote: images > 0 || hasRemoteCss }
-}
-
-// Blank remote url(...) in a CSS string. Regex here is unavoidable — there's no DOM API to rewrite a
-// url() inside a style string without pulling in the full CSSOM.
-const blankRemoteCssUrls = (css: string) =>
-	css.replace(/url\(\s*(['"]?)(?:https?:)?\/\/[^'")]*\1\s*\)/gi, 'url()')
-
-// Neutralize remote assets so the browser never requests them. Parses the (already-sanitized) HTML into a
-// DOM and edits it there — robust against markup/attribute quirks regex would trip on: each remote <img>
-// has its src stashed on data-blocked-src (and is tagged for hiding), and remote url(...) in inline styles
-// and <style> blocks is blanked. Inline (cid:) and data: assets are left to load as normal.
-export const blockRemoteAssets = (html: string) => {
-	const doc = new DOMParser().parseFromString(html, 'text/html')
-
-	doc.querySelectorAll('img').forEach((img) => {
-		const src = img.getAttribute('src') || ''
-		if (!REMOTE_URL.test(src)) return
-		img.setAttribute('data-blocked-src', src)
-		img.removeAttribute('src')
-		img.setAttribute('data-blocked-image', '')
-	})
-
-	doc.querySelectorAll('[style]').forEach((el) => {
-		const style = el.getAttribute('style') || ''
-		const cleaned = blankRemoteCssUrls(style)
-		if (cleaned !== style) el.setAttribute('style', cleaned)
-	})
-
-	doc.querySelectorAll('style').forEach((styleEl) => {
-		const css = styleEl.textContent || ''
-		const cleaned = blankRemoteCssUrls(css)
-		if (cleaned !== css) styleEl.textContent = cleaned
-	})
-
-	return doc.documentElement.outerHTML
+  return normalizedEmail === normalizedValue
 }
 
 export const getFileIcon = (type?: string) => {
-	if (!type) return Paperclip
-	if (type?.startsWith('image/')) return ImageIcon
-	if (type === 'application/pdf') return PDFIcon
-	if (type?.startsWith('video/')) return VideoIcon
-	if (type?.startsWith('audio/')) return AudioIcon
+  if (!type) return 'lucide-paperclip'
+  if (type?.startsWith('image/')) return ImageIcon
+  if (type === 'application/pdf') return PDFIcon
+  if (type?.startsWith('video/')) return VideoIcon
+  if (type?.startsWith('audio/')) return AudioIcon
 
-	return File
+  return 'lucide-file'
 }
 
 export const randomString = (length: number) => {
-	const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-	let result = ''
-	for (let i = 0; i < length; i++) {
-		result += chars.charAt(Math.floor(Math.random() * chars.length))
-	}
-	return result
-}
-
-// `sending`: mentions are flattened to plain links only on the way out. A draft keeps
-// the editor's own mention nodes, so reopening one still shows the chips.
-export const processInlineImages = (mail: ComposeMailData, { sending = false } = {}) => {
-	const htmlBody = mail.html_body! + mail.quoted_content
-	const $ = cheerio.load(htmlBody)
-
-	// Unconditional, unlike the mention flattening below: a draft is rendered by the reader too,
-	// in the same iframe that can't see the editor's stylesheet, so a draft left holding the
-	// variables would already be showing the wrong colours back to its own author.
-	preserveEditorColors($)
-
-	if (sending) flattenMentions($)
-
-	const regularAttachments = mail.attachments?.filter((a) => a.disposition !== 'inline') || []
-	const inlineAttachments = mail.attachments?.filter((a) => a.disposition === 'inline') || []
-	const processedAttachments = [...regularAttachments]
-
-	$('img').each((_, img) => {
-		const $img = $(img)
-		const src = $img.attr('src')
-		if (!src) return
-
-		const cid = $img.attr('data-cid')
-		if (!cid) return
-
-		$img.attr('src', `cid:${cid}`)
-
-		if (src.startsWith('/files') || src.startsWith('/private/files')) {
-			processedAttachments.push({ file_url: src, disposition: 'inline', cid })
-			return
-		}
-
-		const url = new URL(src, window.location.origin)
-		const blob_id = url.searchParams.get('blob_id')
-		if (!blob_id) return
-
-		const attachment = inlineAttachments.find((a) => a.blob_id === blob_id)
-		if (attachment) processedAttachments.push({ ...attachment, cid })
-	})
-
-	return { html_body: $.html(), attachments: processedAttachments }
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+  let result = ''
+  for (let i = 0; i < length; i++) {
+    result += chars.charAt(Math.floor(Math.random() * chars.length))
+  }
+  return result
 }
 
 export const extractNameFromEmail = (email: string) =>
-	email
-		.split('@')[0]
-		.replace(/[._-]/g, ' ')
-		.replace(/\b\w/g, (c) => c.toUpperCase())
+  email
+    .split('@')[0]
+    .replace(/[._-]/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase())
 
-export const getScriptName = (scriptName: string) => {
-	if (scriptName === 'vacation') return __('Vacation Response')
-	if (scriptName === 'frappe_mail_automation') return __('Folder Automation')
-	return `'${scriptName}'`
+export function turnsOffLine(running: string) {
+  if (running === 'vacation') {
+    return __('This turns off auto-reply.')
+  }
+
+  if (running === 'frappe_mail_automation') {
+    return __('This turns off folder automation.')
+  }
+
+  return __('This turns off your rule “{0}”.', [running])
 }
-
-export const isSystemScript = (scriptName: string) =>
-	['vacation', 'frappe_mail_automation'].includes(scriptName)
 
 export { decodeHtmlEntities, hasHtmlContent, plainTextToHtml } from '@/apps/mail/utils/html'
+export { analyzeRemoteAssets, blockRemoteAssets } from '@/apps/mail/utils/remoteAssets'
 
-export const getIcon = (mailbox: MailboxData) => {
-	// The Screener is a system folder: its 'eye' icon is authoritative and can't be overridden by a
-	// stray Mailbox Settings icon (it must never render as a generic folder).
-	if (mailbox._name === SCREENER_MAILBOX_NAME) return 'eye'
-	if (mailbox.icon === 'spam') return 'mail-warning'
-	if (mailbox.icon) return mailbox.icon
-	if (mailbox.role && mailbox.role in FOLDER_ICON_MAP) return FOLDER_ICON_MAP[mailbox.role]
-	return 'folder'
+export const getIcon = (mailbox: {
+  _name?: string
+  icon?: string | null
+  role?: string | null
+}) => {
+  if (mailbox.icon === 'spam') return 'mail-warning'
+  if (mailbox.icon) return mailbox.icon
+  const icon = Object.entries(FOLDER_ICON_MAP).find(([role]) => role === mailbox.role)?.[1]
+  if (icon !== undefined) return icon
+  return 'folder'
 }
 
-// The Screening folder is surfaced to users as the "Screener".
-export const getMailboxName = (mailbox: MailboxData) =>
-	mailbox._name === SCREENER_MAILBOX_NAME ? __('Screener') : mailbox._name
+export const getIconClass = (icon: string) =>
+  Object.entries(FOLDER_ICON_CLASS_MAP).find(([name]) => name === icon)?.[1] ?? `lucide-${icon}`
 
-// Safari reads the blob behind an `<a download>` asynchronously, after the click has
-// already returned, so revoking the object URL in the same tick silently cancels the
-// download. Chrome and Firefox snapshot the blob synchronously, which is why this only
-// shows up on Safari. Keep the URL alive long enough for the browser to read it, then
-// free the blob.
+export const getMailboxName = (mailbox: MailboxData) => mailbox._name
+
 const DOWNLOAD_URL_TTL = 60_000
 
 export const revokeObjectUrlAfterDownload = (url: string) => {
-	setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL)
+  setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL)
 }
 
 export const downloadUrlAsFile = (url: string, filename: string) => {
-	const link = document.createElement('a')
-	link.href = url
-	link.download = filename
-	document.body.appendChild(link)
-	link.click()
-	document.body.removeChild(link)
-	revokeObjectUrlAfterDownload(url)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  revokeObjectUrlAfterDownload(url)
 }

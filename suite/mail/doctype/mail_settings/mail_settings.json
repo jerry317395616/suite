@@ -9,6 +9,12 @@
   "server_url",
   "column_break_xvlo",
   "verify_ssl",
+  "mailroom_section",
+  "mailroom_url",
+  "column_break_mailroom",
+  "mail_tenant",
+  "mail_tenant_secret",
+  "mail_connection_source",
   "mail_client_config_section",
   "show_mail_client_config",
   "column_break_mccs",
@@ -21,14 +27,12 @@
   "column_break_njvq",
   "spamd_scanning_mode",
   "spamd_hybrid_scanning_threshold",
+  "classification_section",
+  "enable_email_classification",
   "accounts_tab",
   "defaults_section",
   "enable_gravatar",
   "default_gravatar",
-  "signup_section",
-  "allow_signup",
-  "column_break_daqm",
-  "signup_domains",
   "event_invites_tab",
   "event_invites_section",
   "custom_event_invites",
@@ -45,18 +49,18 @@
   "advanced_tab",
   "limits_section",
   "exchange_max_export",
-  "exchange_max_import",
   "exchange_export_batch_size",
   "column_break_rvxs",
   "max_email_sync",
   "max_message_payload_size_mb",
   "max_push_notifications",
+  "provider_import_read_threads",
+  "provider_import_write_threads",
   "column_break_cazi",
   "process_pending_emails_batch_size",
   "process_pending_emails_max_batch_size",
   "timeouts_seconds_section",
   "exchange_export_timeout",
-  "exchange_import_timeout",
   "column_break_ahml",
   "scan_message_timeout",
   "column_break_wvdy",
@@ -80,12 +84,13 @@
    "label": "Mail Server"
   },
   {
-   "description": "Mail cluster users connect to, e.g. https://mail.c1.frappemail.com. Frappe Cloud writes it into the site config; set it here to override.",
+   "description": "URL of the mail cluster. Mailroom supplies it once connected.",
    "fieldname": "server_url",
    "fieldtype": "Data",
    "label": "JMAP URL",
    "options": "URL",
-   "placeholder": "https://mail.c1.frappemail.com"
+   "placeholder": "https://mail.bom.frappemail.com",
+   "read_only_depends_on": "eval: doc.mail_tenant"
   },
   {
    "fieldname": "column_break_xvlo",
@@ -97,6 +102,51 @@
    "fieldname": "verify_ssl",
    "fieldtype": "Check",
    "label": "Verify SSL"
+  },
+  {
+   "description": "Manages this site's mail domains, accounts, groups and lists. Suite Cloud supplies the connection on a site it runs; otherwise enter it here.",
+   "fieldname": "mailroom_section",
+   "fieldtype": "Section Break",
+   "label": "Mailroom"
+  },
+  {
+   "fieldname": "mailroom_url",
+   "fieldtype": "Data",
+   "label": "Mailroom URL",
+   "mandatory_depends_on": "eval: doc.mail_tenant || doc.mail_tenant_secret",
+   "no_copy": 1,
+   "options": "URL",
+   "read_only_depends_on": "eval: doc.__onload?.has_suite_cloud_config"
+  },
+  {
+   "fieldname": "column_break_mailroom",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "This site's tenant id at Mailroom: the name of its Mail Tenant record.",
+   "fieldname": "mail_tenant",
+   "fieldtype": "Data",
+   "label": "Mail Tenant",
+   "mandatory_depends_on": "eval: doc.mailroom_url || doc.mail_tenant_secret",
+   "no_copy": 1,
+   "read_only_depends_on": "eval: doc.__onload?.has_suite_cloud_config"
+  },
+  {
+   "description": "This site's secret at Mailroom.",
+   "fieldname": "mail_tenant_secret",
+   "fieldtype": "Password",
+   "label": "Mail Tenant Secret",
+   "mandatory_depends_on": "eval: doc.mailroom_url || doc.mail_tenant",
+   "no_copy": 1,
+   "read_only_depends_on": "eval: doc.__onload?.has_suite_cloud_config"
+  },
+  {
+   "fieldname": "mail_connection_source",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Mail Connection Source",
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fieldname": "mail_client_config_section",
@@ -209,30 +259,6 @@
    "reqd": 1
   },
   {
-   "fieldname": "signup_section",
-   "fieldtype": "Section Break",
-   "label": "Signup"
-  },
-  {
-   "default": "0",
-   "description": "Let visitors create their own mail account with a username of their choice on one of the signup domains.",
-   "fieldname": "allow_signup",
-   "fieldtype": "Check",
-   "label": "Allow Signup"
-  },
-  {
-   "fieldname": "column_break_daqm",
-   "fieldtype": "Column Break"
-  },
-  {
-   "depends_on": "eval: doc.allow_signup",
-   "description": "One domain per line. Each must be one of this site's mail domains.",
-   "fieldname": "signup_domains",
-   "fieldtype": "Small Text",
-   "label": "Signup Domains",
-   "mandatory_depends_on": "eval: doc.allow_signup"
-  },
-  {
    "fieldname": "event_invites_tab",
    "fieldtype": "Tab Break",
    "label": "Event Invites"
@@ -325,14 +351,6 @@
    "description": "Most items one export job may contain, for mail, contacts and calendars alike."
   },
   {
-   "default": "1000",
-   "fieldname": "exchange_max_import",
-   "fieldtype": "Int",
-   "label": "Exchange Max Import",
-   "reqd": 1,
-   "description": "Most items one import job may contain, for mail, contacts and calendars alike."
-  },
-  {
    "default": "500",
    "fieldname": "exchange_export_batch_size",
    "fieldtype": "Int",
@@ -369,6 +387,22 @@
    "description": "Most new messages announced by push notifications per sync; any beyond that arrive silently."
   },
   {
+   "default": "4",
+   "description": "How many workers an import uses to read from the other account or archive. Providers limit the connections one account may open, and IMAP never uses more than 8.",
+   "fieldname": "provider_import_read_threads",
+   "fieldtype": "Int",
+   "label": "Provider Import Read Threads",
+   "non_negative": 1
+  },
+  {
+   "default": "16",
+   "description": "How many messages an import uploads at once while writing into an account. Never more than the mail server allows each account.",
+   "fieldname": "provider_import_write_threads",
+   "fieldtype": "Int",
+   "label": "Provider Import Write Threads",
+   "non_negative": 1
+  },
+  {
    "fieldname": "column_break_cazi",
    "fieldtype": "Column Break"
   },
@@ -400,14 +434,6 @@
    "label": "Mail Exchange Export Timeout",
    "reqd": 1,
    "description": "Seconds an export job may run before the background worker stops it."
-  },
-  {
-   "default": "3600",
-   "fieldname": "exchange_import_timeout",
-   "fieldtype": "Int",
-   "label": "Mail Exchange Import Timeout",
-   "reqd": 1,
-   "description": "Seconds an import job may run before the background worker stops it."
   },
   {
    "fieldname": "column_break_ahml",
@@ -474,12 +500,24 @@
   {
    "fieldname": "column_break_sbzt",
    "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "classification_section",
+   "fieldtype": "Section Break",
+   "label": "Email Classification"
+  },
+  {
+   "default": "1",
+   "description": "Sort incoming mail into Primary, Promotions, Social, Updates and Forums so users can split their Inbox into tabs.",
+   "fieldname": "enable_email_classification",
+   "fieldtype": "Check",
+   "label": "Enable Email Classification"
   }
  ],
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-09-17 13:30:00.000000",
+ "modified": "2026-12-27 18:01:28.236629",
  "modified_by": "Administrator",
  "module": "Mail",
  "name": "Mail Settings",

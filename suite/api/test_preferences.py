@@ -1,0 +1,20 @@
+import frappe
+from frappe.tests import IntegrationTestCase
+
+from suite.api import preferences
+
+
+class TestPreferences(IntegrationTestCase):
+    def setUp(self):
+        self.user = "prefs-user@example.com"
+        if not frappe.db.exists("User", self.user):
+            frappe.get_doc({"doctype": "User", "email": self.user, "first_name": "Prefs"}).insert(
+                ignore_permissions=True
+            )
+
+    def test_a_user_reads_and_changes_their_own_preferences(self):
+        with self.set_user(self.user):
+            self.assertEqual(preferences.get_preferences()["email"], self.user)
+            changed = preferences.update_preferences(first_name="Renamed")
+        self.assertEqual(changed["first_name"], "Renamed")
+        self.assertEqual(frappe.db.get_value("User", self.user, "first_name"), "Renamed")

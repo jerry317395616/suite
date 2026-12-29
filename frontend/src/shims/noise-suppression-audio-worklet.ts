@@ -1,21 +1,8 @@
-/**
- * Thin reimplementation of @workadventure/noise-suppression/audio-worklet that
- * never references `new URL(..., import.meta.url)`.
- *
- * Importing the package entry would pull the 17MB processor + LiteRT vendor
- * assets into the Vite/Rollup graph on every production build. We load the
- * prebundled processor from a static Frappe/Vite public path instead.
- *
- * Processor name and message protocol match package v0.0.4.
- */
-
-/** Absolute URL of the static worklet (see scripts/copy-noise-suppression-assets.mjs). */
 const NOISE_SUPPRESSION_WORKLET_URL = import.meta.env.DEV
   ? '/noise-suppression/audio-worklet-processor.js'
   : '/assets/suite/noise-suppression/audio-worklet-processor.js'
 
-const NOISE_SUPPRESSION_AUDIO_WORKLET_PROCESSOR_NAME =
-  'workadventure-noise-suppression'
+const NOISE_SUPPRESSION_AUDIO_WORKLET_PROCESSOR_NAME = 'workadventure-noise-suppression'
 
 const DEFAULT_READY_TIMEOUT_MS = 30_000
 
@@ -59,10 +46,7 @@ function defaultNumThreads(override?: number): number {
   return Math.max(1, Math.min(4, cores))
 }
 
-function addModuleOnce(
-  context: AudioWorkletCapableContext,
-  moduleUrl: string,
-): Promise<void> {
+function addModuleOnce(context: AudioWorkletCapableContext, moduleUrl: string): Promise<void> {
   let byUrl = moduleLoadCache.get(context)
   if (!byUrl) {
     byUrl = new Map()
@@ -70,8 +54,6 @@ function addModuleOnce(
   }
   let pending = byUrl.get(moduleUrl)
   if (pending) return pending
-  // Drop failed loads from the cache so a missing file / transient fetch
-  // error can succeed on a later call (e.g. after prebuild copies the asset).
   pending = context.audioWorklet.addModule(moduleUrl).catch((err) => {
     byUrl.delete(moduleUrl)
     throw err
@@ -87,23 +69,26 @@ function waitForReady(
   return new Promise((resolve, reject) => {
     const timer = globalThis.setTimeout(() => {
       cleanup()
-      reject(
-        new Error(
-          'Timed out waiting for the noise suppression worklet to initialize.',
-        ),
-      )
+      reject(new Error('Timed out waiting for the noise suppression worklet to initialize.'))
     }, timeoutMs)
 
     const onMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; message?: string }
+      const data: unknown = event.data
+      if (!data || typeof data !== 'object' || !('type' in data)) return
       if (data?.type === 'ready') {
         cleanup()
-        resolve(data as NoiseSuppressionAudioWorkletReadyMessage)
+        resolve({ ...data, type: 'ready' })
         return
       }
       if (data?.type === 'error') {
         cleanup()
-        reject(new Error(data.message || 'Noise suppression worklet error'))
+        reject(
+          new Error(
+            'message' in data && typeof data.message === 'string' && data.message
+              ? data.message
+              : 'Noise suppression worklet error',
+          ),
+        )
       }
     }
 
@@ -136,22 +121,18 @@ export async function createNoiseSuppressionAudioWorklet(
 
   await addModuleOnce(context, moduleUrl)
 
-  const node = new AudioWorkletNode(
-    context,
-    NOISE_SUPPRESSION_AUDIO_WORKLET_PROCESSOR_NAME,
-    {
-      channelCount: 1,
-      channelCountMode: 'explicit',
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      outputChannelCount: [1],
-      processorOptions: {
-        threads,
-        numThreads,
-        bypassUntilReady,
-      },
+  const node = new AudioWorkletNode(context, NOISE_SUPPRESSION_AUDIO_WORKLET_PROCESSOR_NAME, {
+    channelCount: 1,
+    channelCountMode: 'explicit',
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+    processorOptions: {
+      threads,
+      numThreads,
+      bypassUntilReady,
     },
-  )
+  })
 
   return {
     node,

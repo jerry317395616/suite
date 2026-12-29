@@ -1,10 +1,8 @@
-import type { Page } from "@playwright/test";
-import { expect } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 
 type MediaKind = "audio" | "video";
-type ReceiverFault = "zero-bytes" | "decode-stall";
 
-export interface VideoProgress {
+interface VideoProgress {
 	currentTime: number;
 	decodedFrames: number;
 	trackId: string;
@@ -17,13 +15,12 @@ function remoteVideo(page: Page, participantName: string) {
 		.first();
 }
 
-export async function readRemoteVideoProgress(
-	page: Page,
-	participantName: string,
-): Promise<VideoProgress> {
+export async function readRemoteVideoProgress(page: Page, participantName: string): Promise<VideoProgress> {
 	return remoteVideo(page, participantName).evaluate((element, name) => {
-		const video = element as HTMLVideoElement;
-		const stream = video.srcObject as MediaStream | null;
+		if (!(element instanceof HTMLVideoElement)) throw new Error("Expected a video element");
+		const video = element;
+		const stream = video.srcObject;
+		if (stream !== null && !(stream instanceof MediaStream)) throw new Error("Expected a media stream");
 		const track = stream?.getVideoTracks()[0];
 		if (!track) throw new Error(`No remote video track for ${name}`);
 		return {
@@ -34,10 +31,7 @@ export async function readRemoteVideoProgress(
 	}, participantName);
 }
 
-export function monitorRemoteVideoContinuity(
-	page: Page,
-	participantName: string,
-): { stop: () => Promise<void> } {
+export function monitorRemoteVideoContinuity(page: Page, participantName: string) {
 	let stopped = false;
 	let failure: unknown;
 	const monitoring = (async () => {
@@ -74,10 +68,7 @@ export function monitorRemoteVideoContinuity(
 	};
 }
 
-export async function stopLatestLocalTrack(
-	page: Page,
-	kind: MediaKind,
-): Promise<string> {
+export async function stopLatestLocalTrack(page: Page, kind: MediaKind): Promise<string> {
 	const trackId = await page.evaluate((mediaKind) => {
 		return window.__meetMediaFaults?.stopLatestLocalTrack(mediaKind) ?? null;
 	}, kind);
@@ -85,11 +76,7 @@ export async function stopLatestLocalTrack(
 	return trackId;
 }
 
-export async function expectLocalTrackReplaced(
-	page: Page,
-	kind: MediaKind,
-	previousTrackId: string,
-): Promise<void> {
+export async function expectLocalTrackReplaced(page: Page, kind: MediaKind, previousTrackId: string): Promise<void> {
 	await expect
 		.poll(
 			async () => {
@@ -105,55 +92,15 @@ export async function expectLocalTrackReplaced(
 		.toBe(true);
 }
 
-export async function injectRemoteVideoFault(
-	page: Page,
-	participantName: string,
-	fault: ReceiverFault,
-): Promise<VideoProgress> {
-	const baseline = await readRemoteVideoProgress(page, participantName);
-	const injected = await page.evaluate(
-		({ trackId, faultName }) =>
-			window.__meetMediaFaults?.injectReceiverStats(trackId, faultName) ?? false,
-		{ trackId: baseline.trackId, faultName: fault },
-	);
-	if (!injected) throw new Error(`Could not inject ${fault} for ${participantName}`);
-	return baseline;
-}
-
-export async function armNextRemoteVideoFault(
-	page: Page,
-	fault: ReceiverFault,
-): Promise<void> {
-	await page.evaluate((faultName) => {
-		if (!window.__meetMediaFaults) throw new Error("Media fault bridge unavailable");
-		window.__meetMediaFaults.armNextVideoReceiverFault(faultName);
-	}, fault);
-}
-
-export async function setBrowserLifecycle(
-	page: Page,
-	state: { hidden: boolean; online: boolean },
-): Promise<void> {
-	await page.evaluate((next) => {
-		if (!window.__meetMediaFaults)
-			throw new Error("Media fault bridge unavailable");
-		window.__meetMediaFaults.setBrowserLifecycle(next);
-	}, state);
-}
-
 export async function expectRemoteTrackReplaced(
 	page: Page,
 	participantName: string,
 	previousTrackId: string,
 	timeoutMs = 90_000,
 ): Promise<void> {
-	await expect
-		.poll(
-			async () =>
-				(await readRemoteVideoProgress(page, participantName)).trackId,
-			{ timeout: timeoutMs },
-		)
-		.not.toBe(previousTrackId);
+	await expect(async () => {
+		expect((await readRemoteVideoProgress(page, participantName)).trackId).not.toBe(previousTrackId);
+	}).toPass({ timeout: timeoutMs });
 }
 
 declare global {
@@ -161,9 +108,6 @@ declare global {
 		__meetMediaFaults?: {
 			latestLocalTrackId(kind: MediaKind): string | null;
 			stopLatestLocalTrack(kind: MediaKind): string | null;
-			injectReceiverStats(trackId: string, fault: ReceiverFault): Promise<boolean>;
-			armNextVideoReceiverFault(fault: ReceiverFault): void;
-			setBrowserLifecycle(state: { hidden: boolean; online: boolean }): void;
 		};
 	}
 }

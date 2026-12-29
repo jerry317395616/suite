@@ -9,7 +9,6 @@ import { expectRemoteVideoReceiving } from "../helpers/media";
 test.describe("Participant Connection switching", () => {
 	test(
 		"switches from the preview without a second confirmation",
-		{ tag: "@meet-group-3" },
 		async ({ hostPage, createMeeting, createParticipant }) => {
 			const meetingId = await createMeeting();
 			const secondHostEndpoint = await createParticipant();
@@ -23,8 +22,8 @@ test.describe("Participant Connection switching", () => {
 			]);
 
 			await Promise.all([
-				expect(hostPage.locator("[data-participant-id]")).toHaveCount(2),
-				expect(guest.page.locator("[data-participant-id]")).toHaveCount(2),
+				expect(hostPage.locator("[data-testid^='participant-tile-']")).toHaveCount(2),
+				expect(guest.page.locator("[data-testid^='participant-tile-']")).toHaveCount(2),
 				expectRemoteVideoReceiving(hostPage, "Endpoint Observer"),
 				expectRemoteVideoReceiving(guest.page, meetHostName),
 			]);
@@ -50,7 +49,7 @@ test.describe("Participant Connection switching", () => {
 			);
 
 			await Promise.all([
-				expect(guest.page.locator("[data-participant-id]")).toHaveCount(2),
+				expect(guest.page.locator("[data-testid^='participant-tile-']")).toHaveCount(2),
 				expectRemoteVideoReceiving(guest.page, meetHostName),
 			]);
 		},

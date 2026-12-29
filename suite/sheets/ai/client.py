@@ -28,6 +28,9 @@ _SYSTEM = (
     "evaluate it. Reference real cells/ranges from the provided context.\n"
     "- Target cells using A1 notation (column letters + row number), consistent "
     "with the selection and headers given.\n"
+    "- Dates in the context are in the sheet's `date_order` (day/month/year or "
+    "month/day/year). Write every date, as a value or as text inside a formula, "
+    "in that same order.\n"
     "- If the request is a question about the data rather than an edit, return a "
     "single `answer` action with a short text reply and do not modify any cells.\n"
     "- Only emit actions you are confident about. If nothing sensible can be done, "
@@ -103,7 +106,6 @@ def generate_actions(prompt: str, context: dict, api_key: str, model: str) -> li
     except anthropic.RateLimitError:
         frappe.throw("The AI service is rate-limited right now. Try again in a moment.")
     except anthropic.APIStatusError as e:
-        # Never echo the exception body — it can include request details.
         frappe.throw(f"The AI request failed (HTTP {e.status_code}).")
     except anthropic.APIConnectionError:
         frappe.throw("Could not reach the AI service. Check the server's network access.")

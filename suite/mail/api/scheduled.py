@@ -18,7 +18,12 @@ management queue API, correlated through the ENVID this app writes into every en
 queue side contributes what JMAP cannot: retry counts, the next retry time, the last error of
 a temporarily failing delivery, and whether "queued" means a first attempt or a retry wait. It is read
 best-effort with the admin connection, exposing only messages matching the account's own
-submissions; without it rows just lack the retry detail.
+submissions; without it rows just lack the retry detail. A delivery report mailed back to the
+account settles a recipient the server still calls undecided: Stalwart v0.16 never updates
+deliveryStatus after a delivery fails, so the bounce, matched by the same ENVID, is the only
+record of it (see suite.mail.bounces). A recipient the server refused while taking the
+submission, such as an address suppressed after a hard bounce, is the exception: it is "no" in
+deliveryStatus from the start, held or not, and no bounce follows.
 
 The referenced Email may have been deleted after scheduling (EmailSubmission/get then returns a
 dangling emailId): such a delivery can still be cancelled — there is just no message to move
@@ -38,6 +43,7 @@ from uuid import NAMESPACE_OID, uuid5, uuid7
 import frappe
 from frappe import _
 from frappe.utils import (
+    add_to_date,
     cint,
     get_datetime,
     get_datetime_str,
@@ -51,6 +57,8 @@ from jmap.models.responses import SetResponse
 from pydantic import BaseModel, model_validator
 from redis.exceptions import LockError
 
+from suite.mail.api.mail import get_undo_send_hold
+from suite.mail.bounces import get_reports
 from suite.mail.jmap import (
     SuiteJMAPClient,
     build_submission_envelope,
@@ -65,6 +73,7 @@ from suite.mail.jmap import (
     omit_none,
 )
 from suite.mail.utils import log_mail_error
+from suite.mail.utils.delivery_status import is_suppressed_reply
 from suite.mail.utils.dt import from_utc_z, normalize_utc_z, to_utc_z
 from suite.mail.utils.validation import JMAPId, UtcZ
 from suite.utils.validation import parse, without_blanks
@@ -73,19 +82,14 @@ SUBMISSION_PROPERTIES = ["id", "emailId", "threadId", "undoStatus", "sendAt", "e
 DETAIL_PROPERTIES = [*SUBMISSION_PROPERTIES, "deliveryStatus", "identityId", "dsnBlobIds", "mdnBlobIds"]
 EMAIL_SUMMARY_PROPERTIES = ["id", "threadId", "subject", "from", "to", "cc", "bcc"]
 
-# Method errors that say the account (or the object) is not there — as opposed to a server
-# that could not answer just now.
 GONE_ERRORS = ("accountNotFound", "notFound")
 
-# How a lookup reads a call the server refused: "empty" as nothing found whatever the error
-# (a listing shows what it can), "gone" as nothing found only when the error says so, and
-# "throw" never.
 Refused = Literal["empty", "gone", "throw"]
 
-# How long a retry waits for another retry of the same record to finish (seconds), and how long
-# one may hold the record: past every request it makes timing out.
 RETRY_LOCK_WAIT = 10
 RETRY_LOCK_TIMEOUT = 600
+
+STUCK_AFTER_MINUTES = 5
 
 
 class SubmissionFilter(BaseModel):
@@ -124,15 +128,18 @@ def get_submissions(
     thread_id: str | None = None,
     before: str | None = None,
     after: str | None = None,
+    waiting_only: bool = False,
     page: int = 1,
     page_length: int = 50,
+    start: int | None = None,
 ) -> dict:
     """Browses one page of the account's EmailSubmission objects, newest sendAt first —
     returned as {"rows", "total"} so the listing can paginate past the server's single-query
     cap (maxObjectsInGet).
 
     The filters are the RFC 8621 §7.3 FilterCondition properties: `undo_status` is one of
-    pending/final/canceled, `before`/`after` bound sendAt (UTC `...Z` timestamps)."""
+    pending/final/canceled, `before`/`after` bound sendAt (UTC `...Z` timestamps). `waiting_only`
+    narrows the listing to the sends worth pointing out, as `_waiting_filter` defines them."""
 
     _validate_ids(account=account)
     filter = parse(
@@ -146,6 +153,8 @@ def get_submissions(
             "after": after,
         },
     ).to_jmap()
+    if waiting_only:
+        filter = _waiting_filter(filter)
 
     page = max(cint(page), 1)
     page_length = min(max(cint(page_length), 1), 100)
@@ -154,7 +163,7 @@ def get_submissions(
     ids, total = _query_submissions(
         client,
         filter or None,
-        position=(page - 1) * page_length,
+        position=max(cint(start), 0) if start is not None else (page - 1) * page_length,
         limit=page_length,
         sort=[{"property": "sentAt", "isAscending": False}],
     )
@@ -163,11 +172,16 @@ def get_submissions(
 
     fetched = _get_submissions(client, ids, [*SUBMISSION_PROPERTIES, "deliveryStatus"], refused="empty")
     queue_by_envid = _queue_messages_by_envid(fetched)
+    reports_by_envid = _reports_by_envid(account, fetched)
 
-    # The query's order (sentAt desc) is the listing's order; get() does not guarantee it.
     submissions_by_id = {s["id"]: s for s in fetched}
     rows = [
-        _serialize_submission(submission, None, queue_by_envid.get(_envid(submission)))
+        _serialize_submission(
+            submission,
+            None,
+            queue_by_envid.get(_envid(submission)),
+            reports_by_envid.get(_envid(submission)) or [],
+        )
         for id in ids
         if (submission := submissions_by_id.get(id))
     ]
@@ -195,8 +209,9 @@ def get_scheduled_mail(account: str, id: str) -> dict:
 
     submission = submissions[0]
     queue_message = _queue_messages_by_envid([submission]).get(_envid(submission))
+    reports = _reports_by_envid(account, [submission]).get(_envid(submission)) or []
 
-    row = _serialize_submission(submission, None, queue_message)
+    row = _serialize_submission(submission, None, queue_message, reports)
     emails = _get_emails(client, [submission.get("emailId")], EMAIL_SUMMARY_PROPERTIES)
     _add_email_fields(row, emails[0] if emails else None)
 
@@ -209,14 +224,15 @@ def get_scheduled_mail(account: str, id: str) -> dict:
             "envelope_recipients": [r.get("email") for r in envelope.get("rcptTo") or []],
             "priority": cint((mail_from.get("parameters") or {}).get("MT-PRIORITY")),
             "next_retry": normalize_utc_z((queue_message or {}).get("nextRetry")),
-            "dsn_count": len(submission.get("dsnBlobIds") or []),
+            "dsn_count": max(len(submission.get("dsnBlobIds") or []), len(reports)),
+            "dsn_thread_id": reports[0]["thread_id"] if reports else None,
             "mdn_count": len(submission.get("mdnBlobIds") or []),
         }
     )
     return row
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def reschedule_mail(account: str, id: str, send_at: str) -> dict:
     """Moves a held submission's delivery time. `send_at` is UTC `...Z`."""
 
@@ -231,7 +247,7 @@ def reschedule_mail(account: str, id: str, send_at: str) -> dict:
     return {"id": created["id"], "send_at": to_utc_z(send_at)}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def send_scheduled_mail_now(account: str, id: str) -> dict:
     """Delivers a held submission immediately."""
 
@@ -245,7 +261,7 @@ def send_scheduled_mail_now(account: str, id: str) -> dict:
     return {"id": created["id"], "thread_id": submission.get("threadId")}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def cancel_scheduled_mail(account: str, id: str) -> dict:
     """Cancels a held submission's delivery and moves the message back to Drafts."""
 
@@ -258,15 +274,14 @@ def cancel_scheduled_mail(account: str, id: str) -> dict:
     if undo_status == "pending":
         _cancel_submission(client, id)
     elif undo_status != "canceled":
-        frappe.throw(_("This email has already been delivered and can no longer be changed."))
-    # Already canceled (e.g. a retried undo whose move below failed): skip straight to the move.
+        frappe.throw(_("This delivery has already finished and can no longer be changed."))
 
     email_id = _move_email_to_drafts(client, account, submission.get("emailId"))
 
     return {"id": email_id}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def retry_failed_mail(account: str, id: str) -> dict:
     """Resubmits a finalized submission's email for immediate delivery, replacing the failed
     record so the listing shows only the live attempt. A record that was already retried - by
@@ -280,9 +295,6 @@ def retry_failed_mail(account: str, id: str) -> dict:
         args = _resubmit_args(client, submission)
 
         if replacement := _replacement_of(client, submission):
-            # Already retried: the email went out again as `replacement`, and only the removal
-            # of this record failed. Sending it once more would send the email twice, so the
-            # retry that is left to do is the removal.
             _drop_retried_record(client, id)
             return {"id": replacement["id"]}
 
@@ -294,7 +306,7 @@ def retry_failed_mail(account: str, id: str) -> dict:
     return {"id": created["id"]}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def dismiss_failed_mail(account: str, id: str) -> None:
     """Drops a finalized submission's record from the Outbox listing."""
 
@@ -305,19 +317,18 @@ def dismiss_failed_mail(account: str, id: str) -> None:
     _destroy_submission(client, id)
 
 
-# --- delivery state ------------------------------------------------------------------------------
-
-# Recipient/overall statuses, worst first. "queued" is a released delivery the MTA has not
-# concluded yet (first attempt or between retries); "sent" is relayed with no confirmation;
-# "displayed" means a read receipt (MDN) arrived — the furthest a delivery can get.
 STATUS_SEVERITY = ("failed", "retrying", "queued", "scheduled", "cancelled", "sent", "delivered", "displayed")
 PROBLEM_STATUSES = ("failed", "retrying", "queued")
 
+REPORTED_DELIVERY = {"failed": "no", "delivered": "yes"}
 
-def _serialize_submission(submission: dict, email: dict | None, queue_message: dict | None) -> dict:
+
+def _serialize_submission(
+    submission: dict, email: dict | None, queue_message: dict | None, reports: list[dict]
+) -> dict:
     """One Outbox row: the submission itself plus its merged delivery state."""
 
-    recipients_status = _recipient_states(submission, queue_message)
+    recipients_status = _recipient_states(submission, queue_message, reports)
     retries = [r["retries"] for r in recipients_status if r["retries"] is not None]
 
     row = {
@@ -325,8 +336,6 @@ def _serialize_submission(submission: dict, email: dict | None, queue_message: d
         "email_id": submission.get("emailId"),
         "thread_id": submission.get("threadId"),
         "send_at": submission.get("sendAt"),
-        # A released delivery can be cancelled for as long as it is pending; the actions
-        # offered for a retrying row depend on this, not on the display status.
         "undo_status": submission.get("undoStatus"),
         "status": _overall_status(submission, recipients_status),
         "retries": max(retries) if retries else None,
@@ -369,11 +378,18 @@ def _add_email_fields(row: dict, email: dict | None) -> None:
     )
 
 
-def _recipient_states(submission: dict, queue_message: dict | None) -> list[dict]:
-    """Merges deliveryStatus and MTA-queue state into one row per recipient."""
+def _recipient_states(submission: dict, queue_message: dict | None, reports: list[dict]) -> list[dict]:
+    """Merges deliveryStatus, MTA-queue state and the delivery reports mailed back (newest
+    first) into one row per recipient."""
 
     delivery = submission.get("deliveryStatus") or {}
     queue_recipients = (queue_message or {}).get("recipients") or {}
+    reported = {
+        recipient["email"].lower(): recipient
+        for report in reversed(reports)
+        for recipient in report["recipients"]
+        if recipient["action"] in REPORTED_DELIVERY
+    }
     envelope_emails = [r.get("email") for r in (submission.get("envelope") or {}).get("rcptTo") or []]
 
     emails = list(dict.fromkeys([*envelope_emails, *delivery, *queue_recipients]))
@@ -384,18 +400,24 @@ def _recipient_states(submission: dict, queue_message: dict | None) -> list[dict
         status = delivery.get(email) or {}
         queued = queue_recipients.get(email) or {}
         queue_status = queued.get("status") or {}
+        report = reported.get((email or "").lower()) or {}
+        settled = status
+        if report and status.get("delivered") not in ("yes", "no"):
+            settled = {**status, "delivered": REPORTED_DELIVERY[report["action"]]}
 
         states.append(
             {
                 "email": email,
                 "status": _recipient_status(
-                    held, status, queue_status.get("@type"), queued.get("retryCount")
+                    held, settled, queue_status.get("@type"), queued.get("retryCount")
                 ),
                 "reason": queue_status.get("errorMessage")
                 or queue_status.get("responseMessage")
+                or report.get("reason")
+                or report.get("status")
                 or status.get("smtpReply"),
-                # The raw DeliveryStatus, so the details page can show the exact server state.
                 "smtp_reply": status.get("smtpReply"),
+                "suppressed": is_suppressed_reply(status.get("smtpReply")),
                 "delivered": status.get("delivered"),
                 "displayed": status.get("displayed"),
                 "retries": queued.get("retryCount"),
@@ -412,22 +434,24 @@ def _recipient_status(
     """One recipient's latest place in the lifecycle, computed from the submission's
     DeliveryStatus (delivered: queued/yes/no/unknown, displayed: unknown/yes). The MTA
     queue's live state only refines what "queued" currently means — a first attempt in
-    flight or a failed one waiting to retry."""
+    flight or a failed one waiting to retry. A recipient the server refused while taking a held
+    submission has failed already."""
+
+    delivered = delivery.get("delivered")
+    if delivered == "no":
+        return "failed"
 
     if held:
         return "scheduled"
 
     if delivery.get("displayed") == "yes":
-        return "displayed"  # a read receipt (MDN) arrived — implies delivery
+        return "displayed"
 
-    delivered = delivery.get("delivered")
-    if delivered == "no":
-        return "failed"
     if delivered == "yes":
         return "delivered"
     if delivered == "queued" or (delivered is None and queue_status):
         return "retrying" if queue_status == "TemporaryFailure" or cint(retry_count) else "queued"
-    return "sent"  # "unknown": relayed with no delivery confirmation
+    return "sent"
 
 
 def _overall_status(submission: dict, recipients_status: list[dict]) -> str:
@@ -460,6 +484,31 @@ def _hold_active(submission: dict) -> bool:
     return datetime.fromisoformat(send_at.replace("Z", "+00:00")) > datetime.now(UTC)
 
 
+def _waiting_filter(filter: dict) -> dict:
+    """`filter`, narrowed to sends held until a time someone chose and released mail that is stuck.
+
+    On the server a mail held for Undo send is the same as a scheduled one: pending, with a sendAt
+    ahead. What tells them apart is how far ahead: no Undo hold can be due later than one placed
+    this instant, so only a sendAt past that was chosen. A scheduled send that close is about to
+    go and reads as gone. The extra second keeps out a hold placed this same second: sendAt has
+    whole seconds and `after` includes its own.
+
+    Released mail stays pending for as long as it is in the queue. The queue's own retry state is
+    out of reach (see `_queue_messages_by_envid`), so age is what tells a delivery that keeps
+    failing from one going out.
+    """
+
+    _, undo_hold = get_undo_send_hold()
+    pending = {**filter, "undoStatus": "pending"}
+    return {
+        "operator": "OR",
+        "conditions": [
+            {**pending, "after": to_utc_z(add_to_date(undo_hold, seconds=1))},
+            {**pending, "before": to_utc_z(add_to_date(now(), minutes=-STUCK_AFTER_MINUTES))},
+        ],
+    }
+
+
 def _envid(submission: dict) -> str | None:
     """The submission envelope's ENVID — the key that ties it to its MTA queue message."""
 
@@ -477,6 +526,30 @@ def _queue_messages_by_envid(submissions: list[dict]) -> dict[str, dict]:
     return {}
 
 
+def _reports_by_envid(account: str, submissions: list[dict]) -> dict[str, list[dict]]:
+    """The delivery reports mailed back on the given submissions, keyed by ENVID, newest first.
+
+    Only released deliveries can have one, so held and cancelled submissions are skipped. Read
+    best-effort, like the queue: without it rows keep the server's state.
+    """
+
+    released = [
+        s
+        for s in submissions
+        if _envid(s) and s.get("sendAt") and s.get("undoStatus") != "canceled" and not _hold_active(s)
+    ]
+    if not released:
+        return {}
+
+    try:
+        return get_reports(
+            account, [_envid(s) for s in released], min(normalize_utc_z(s["sendAt"]) for s in released)
+        )
+    except Exception:
+        log_mail_error(_("Failed to read delivery reports"), frappe.get_traceback(with_context=True))
+        return {}
+
+
 def _identity_email(account: str, identity_id: str | None) -> str | None:
     """The sending identity's email address, when the id still resolves."""
 
@@ -486,13 +559,9 @@ def _identity_email(account: str, identity_id: str | None) -> str | None:
     try:
         identities = get_cached_identities(account)
     except MethodError:
-        # The address is one detail of the row: a refused Identity/get must not cost the rest.
         return None
 
     return next((i.get("email") for i in identities if i.get("id") == identity_id), None)
-
-
-# --- submission plumbing -------------------------------------------------------------------------
 
 
 def _query_page(
@@ -508,7 +577,6 @@ def _query_page(
         )
 
     if h.error:
-        # Only the listing queries: a refused query reads as an Outbox with nothing in it.
         return {"ids": [], "total": 0}
 
     return h.result.to_wire()
@@ -531,8 +599,6 @@ def _query_submissions(
     since the pager advances in strides of the full page."""
 
     limit = limit or client.capabilities.limits.max_objects_in_get
-    # One id past the page is a look-ahead: whether more matches exist is then known even
-    # when the server's total is missing or zero-valued.
     target = limit + 1
 
     ids: list[str] = []
@@ -547,8 +613,6 @@ def _query_submissions(
             total = int(body["total"])
 
         ids.extend(batch)
-        # A batch below the enforced limit is the end of the results; one that merely
-        # filled a clamp is not — loop on for the rest of the page.
         if not batch or len(batch) < served_limit:
             break
         if total is not None and position + len(ids) >= total:
@@ -558,8 +622,6 @@ def _query_submissions(
     ids = ids[:limit]
 
     if total is None:
-        # calculateTotal is requested, but RFC 8620 §5.5 lets a server omit total; the
-        # floor then sits one past a full page, so the pager can still advance.
         total = position + len(ids) + (1 if has_more else 0)
 
     return ids, int(total)
@@ -697,7 +759,6 @@ def _retrying(account: str, submission_id: str) -> Iterator[None]:
     try:
         yield
     finally:
-        # A lock that ran out is no longer ours to release, and no reason to fail the retry.
         with suppress(LockError):
             lock.release()
 
@@ -756,9 +817,9 @@ def _get_pending_submission(client: SuiteJMAPClient, id: str) -> dict:
 
     undo_status = submission.get("undoStatus")
     if undo_status == "canceled":
-        frappe.throw(_("This scheduled delivery has been cancelled."))
+        frappe.throw(_("This scheduled delivery has been canceled."))
     if undo_status != "pending":
-        frappe.throw(_("This email has already been delivered and can no longer be changed."))
+        frappe.throw(_("This delivery has already finished and can no longer be changed."))
 
     return submission
 
@@ -828,13 +889,11 @@ def _replace_submission(
     try:
         return _resubmit(client, account, **args, envelope_id=str(uuid7()), hold_until=hold_until)
     except Exception:
-        # The old submission is already canceled: fail closed as a cancellation, so the
-        # message lands back in Drafts instead of sitting in Sent never sending.
         log_mail_error(_("Failed to resubmit scheduled email"), frappe.get_traceback(with_context=True))
         _move_email_to_drafts(client, account, args["email_id"])
         frappe.throw(
             _(
-                "The email could not be resubmitted; its delivery was cancelled and the message "
+                "The email could not be resubmitted; its delivery was canceled and the message "
                 "moved back to Drafts."
             )
         )
@@ -864,8 +923,6 @@ def _move_email_to_drafts(client: SuiteJMAPClient, account: str, email_id: str |
 
     from suite.mail.doctype.mail_message.mail_message import _remove_cached_messages
 
-    # Nothing to move must mean the message is known to be gone: after a refused lookup it
-    # may still sit in Sent, and answering as if it were handled would read as moved.
     emails = _get_emails(client, [email_id], ["mailboxIds"], refused="throw")
     if not emails:
         return None
@@ -874,8 +931,6 @@ def _move_email_to_drafts(client: SuiteJMAPClient, account: str, email_id: str |
         account, "drafts", create_if_not_exists=True, raise_exception=True
     )
 
-    # Replace (not patch) mailboxIds so the message leaves Sent; restore $draft on its own, so the
-    # flags the message carries ($seen, $flagged, ...) stay.
     with client.batch() as b:
         h = b.mail.email.set(
             update={email_id: {"mailboxIds": {drafts_mailbox_id: True}, "keywords/$draft": True}}
@@ -883,17 +938,10 @@ def _move_email_to_drafts(client: SuiteJMAPClient, account: str, email_id: str |
     if h.error:
         frappe.throw(format_method_error(h.error))
     if email_id not in h.result.updated:
-        # The submission is already canceled; retrying this action skips the cancel
-        # step (undoStatus is "canceled") and reattempts the move.
         frappe.throw(get_set_error_message(h.result, "update", email_id))
 
-    # Evict the cached copy — it still carries the Sent mailbox and would show a
-    # stale folder label in Drafts until the next sync.
     _remove_cached_messages(account, [email_id])
 
-    # Refresh the open mailbox views (both the folder it left and the one it landed in). The
-    # composer that raised the undo toast is unmounted by the time Undo runs, so the refresh
-    # rides the same realtime event the message actions use.
     previous_mailbox_ids = list(emails[0].get("mailboxIds") or {})
     frappe.publish_realtime(
         "new_mail_created", list({drafts_mailbox_id, *previous_mailbox_ids}), user=frappe.session.user

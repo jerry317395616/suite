@@ -1,411 +1,352 @@
-import { type ComputedRef, computed, type Ref } from "vue";
-import type { Participant } from "../utils/media/ParticipantManager";
-import type { PinnedTile } from "./useGridLayout";
-import { useResponsiveGrid } from "./useResponsiveGrid";
+import { computed, shallowRef, watch, watchEffect, type ComputedRef, type Ref } from 'vue'
+
+import { translate as __ } from '@/platform/translation'
+
+import type { Participant } from '../types'
+import type { PinnedTile } from './useGridLayout'
+import { useResponsiveGrid } from './useResponsiveGrid'
 
 interface LayoutDeps {
-	raisedHands: Ref<Record<string, string>>;
-	activeSpeakerIds: Ref<string[]>;
-	stableSpeakerIds: Ref<string[]>;
+  raisedHands: Ref<Record<string, string>>
+  activeSpeakerIds: Ref<string[]>
+  stableSpeakerIds: Ref<string[]>
+  sharedStageParticipantIds?: Ref<string[]>
+  sharedStagePresentationOrders?: Ref<Record<string, string[]>>
 }
 
 interface DisplayParticipantsResult {
-	list: Participant[];
-	hidden: Participant[];
-	extra: number;
+  list: Participant[]
+  hidden: Participant[]
+  extra: number
 }
 
 interface LayoutParticipant extends Participant {
-	isVisible: boolean;
-	slotIndex: number;
+  isVisible: boolean
+  slotIndex: number
 }
 
 interface UseLayoutReturn {
-	mode: ComputedRef<"grid" | "sidebar">;
-	gridColumns: ComputedRef<number>;
-	displayParticipants: ComputedRef<DisplayParticipantsResult>;
-	allParticipants: ComputedRef<LayoutParticipant[]>;
-	visibleTileCount: ComputedRef<number>;
-	hiddenParticipantsTooltip: ComputedRef<string>;
+  mode: ComputedRef<'grid' | 'sidebar'>
+  gridColumns: ComputedRef<number>
+  displayParticipants: ComputedRef<DisplayParticipantsResult>
+  allParticipants: ComputedRef<LayoutParticipant[]>
+  visibleTileCount: ComputedRef<number>
+  vacantStripSlots: ComputedRef<number[]>
+  overflowSlotIndex: ComputedRef<number>
+  hiddenParticipantsTooltip: ComputedRef<string>
 }
 
 interface LayoutOptions {
-	localTileCount?: 0 | 1;
+  localTileCount?: 0 | 1
 }
 
 export function useLayout(
-	participants: Ref<Record<string, Participant>>,
-	pinnedTiles: Ref<PinnedTile[]>,
-	layoutDeps: LayoutDeps,
-	extraTiles: Ref<number>,
-	options: LayoutOptions = {},
+  participants: Ref<Record<string, Participant>>,
+  pinnedTiles: Ref<PinnedTile[]>,
+  layoutDeps: LayoutDeps,
+  extraTiles: Ref<number>,
+  options: LayoutOptions = {},
 ): UseLayoutReturn {
-	const localTileCount = options.localTileCount ?? 1;
-	const { isMobile, maxColumns, sidebarMaxColumns } = useResponsiveGrid();
+  const localTileCount = options.localTileCount ?? 1
+  const { isMobile, maxColumns, sidebarMaxColumns } = useResponsiveGrid()
 
-	const mode = computed<"grid" | "sidebar">(() =>
-		pinnedTiles.value.length > 0 ? "sidebar" : "grid",
-	);
+  const mode = computed<'grid' | 'sidebar'>(() =>
+    pinnedTiles.value.length > 0 ? 'sidebar' : 'grid',
+  )
 
-	const stripParticipants = computed<Record<string, Participant>>(() => {
-		return participants.value;
-	});
+  const stripParticipants = computed<Record<string, Participant>>(() => {
+    return participants.value
+  })
 
-	const maxVisibleTiles = computed<number>(() => {
-		if (mode.value === "sidebar") {
-			if (isMobile.value) return 3;
-			return sidebarMaxColumns.value * 4;
-		}
-		return maxColumns.value * 4;
-	});
+  const getPinnedParticipantId = (): string[] =>
+    pinnedTiles.value.filter((t) => t.type === 'participant').map((t) => t.id)
 
-	// ── Slot persistence ──────────────────────────────────────────────────────
+  const sidebarColumnsFor = (): number => {
+    if (isMobile.value) return 1
+    const pinned = new Set(getPinnedParticipantId())
+    const count =
+      Object.keys(participants.value).filter((id) => !pinned.has(id)).length +
+      localTileCount +
+      extraTiles.value
+    return Math.min(sidebarMaxColumns.value, count > 4 ? 2 : 1)
+  }
+  const sidebarColumns = shallowRef(1)
+  watch(
+    () =>
+      JSON.stringify([
+        pinnedTiles.value,
+        isMobile.value,
+        sidebarMaxColumns.value,
+        extraTiles.value,
+      ]),
+    () => {
+      sidebarColumns.value = sidebarColumnsFor()
+    },
+    { immediate: true, flush: 'sync' },
+  )
+  watch(
+    () => Object.keys(participants.value).length,
+    () => {
+      sidebarColumns.value = Math.max(sidebarColumns.value, sidebarColumnsFor())
+    },
+    { flush: 'sync' },
+  )
 
-	let slotAssignments: Map<string, number> = new Map();
-	const lastPromotion = new Map<string, number>();
-	let previousPriorities = new Map<string, number>();
-	let promotionSequence = 0;
+  const maxVisibleTiles = computed<number>(() => {
+    if (mode.value === 'sidebar') {
+      if (isMobile.value) return 3
+      return sidebarColumns.value * 4
+    }
+    return maxColumns.value * 4
+  })
 
-	// ── Priority ──────────────────────────────────────────────────────────────
+  const getPriority = (
+    p: Participant,
+    activeSpeakerSet: Set<string>,
+    stableSpeakerSet: Set<string>,
+    raisedHands: Record<string, string>,
+  ): number => {
+    const isActive = activeSpeakerSet.has(p.user_id)
+    const isStable = stableSpeakerSet.has(p.user_id)
+    const hasVideo = !!p.video_enabled
+    const hasHand = !!raisedHands[p.user_id]
+    if (isActive && hasVideo) return 0
+    if (isActive) return 1
+    if (hasHand) return 2
+    if (isStable && hasVideo) return 3
+    if (isStable) return 4
+    if (hasVideo) return 5
+    return 6
+  }
 
-	const getPriority = (
-		p: Participant,
-		activeSpeakerSet: Set<string>,
-		stableSpeakerSet: Set<string>,
-		raisedHands: Record<string, string>,
-	): number => {
-		const isActive = activeSpeakerSet.has(p.user_id);
-		const isStable = stableSpeakerSet.has(p.user_id);
-		const hasVideo = !!p.video_enabled;
-		const hasHand = !!raisedHands[p.user_id];
-		if (isActive && hasVideo) return 0;
-		if (isActive) return 1;
-		if (hasHand) return 2;
-		if (isStable && hasVideo) return 3;
-		if (isStable) return 4;
-		if (hasVideo) return 5;
-		return 6;
-	};
+  const getRemoteCapacity = (remoteCount: number, pinnedParticipantIds: string[]): number => {
+    const overlayRemoteCount = pinnedParticipantIds.length
+    const stripRemoteCount = remoteCount - overlayRemoteCount
+    const reserved = localTileCount + extraTiles.value
+    const total = stripRemoteCount + reserved
+    const threshold = maxVisibleTiles.value
 
-	const getPinnedParticipantId = (): string[] =>
-		pinnedTiles.value.filter((t) => t.type === "participant").map((t) => t.id);
+    if (total <= threshold) return remoteCount
 
-	const getRemoteCapacity = (
-		remoteCount: number,
-		pinnedParticipantIds: string[],
-	): number => {
-		const overlayRemoteCount = pinnedParticipantIds.length;
-		const stripRemoteCount = remoteCount - overlayRemoteCount;
-		const reserved = localTileCount + extraTiles.value;
-		const total = stripRemoteCount + reserved;
-		const threshold = maxVisibleTiles.value;
+    return Math.min(
+      remoteCount,
+      Math.max(overlayRemoteCount, threshold - reserved - 1 + overlayRemoteCount),
+    )
+  }
 
-		if (total <= threshold) return remoteCount;
+  const buildPriorityMap = (
+    remotes: Participant[],
+    activeSpeakerSet: Set<string>,
+    stableSpeakerSet: Set<string>,
+    raisedHands: Record<string, string>,
+  ): Map<string, number> => {
+    const priorityMap = new Map<string, number>()
+    for (const participant of remotes) {
+      priorityMap.set(
+        participant.user_id,
+        getPriority(participant, activeSpeakerSet, stableSpeakerSet, raisedHands),
+      )
+    }
+    return priorityMap
+  }
 
-		return Math.min(
-			remoteCount,
-			Math.max(
-				overlayRemoteCount,
-				threshold - reserved - 1 + overlayRemoteCount,
-			),
-		);
-	};
+  const partitionVisibleAndHidden = (
+    sortedRemotes: Participant[],
+    remoteCapacity: number,
+    pinnedParticipantIds: string[],
+  ): DisplayParticipantsResult => {
+    const pins = new Set(pinnedParticipantIds)
+    const pinned = sortedRemotes.filter((p) => pins.has(p.user_id))
+    const unpinned = sortedRemotes.filter((p) => !pins.has(p.user_id))
+    const stripCapacity = Math.max(0, remoteCapacity - pinned.length)
+    return {
+      list: [...unpinned.slice(0, stripCapacity), ...pinned],
+      hidden: unpinned.slice(stripCapacity),
+      extra: Math.max(0, unpinned.length - stripCapacity),
+    }
+  }
 
-	const buildPriorityMap = (
-		remotes: Participant[],
-		activeSpeakerSet: Set<string>,
-		stableSpeakerSet: Set<string>,
-		raisedHands: Record<string, string>,
-	): Map<string, number> => {
-		const priorityMap = new Map<string, number>();
-		for (const participant of remotes) {
-			priorityMap.set(
-				participant.user_id,
-				getPriority(
-					participant,
-					activeSpeakerSet,
-					stableSpeakerSet,
-					raisedHands,
-				),
-			);
-		}
-		return priorityMap;
-	};
+  let personalSlots: (string | undefined)[] = []
+  let personalLayoutKey = ''
+  let personalOverflowSlot: number | undefined
+  const stripSlots = new Map<string, number>()
+  let vacancies: number[] = []
 
-	const pruneSlotAssignments = (remotes: Participant[]) => {
-		const currentIds = new Set(
-			remotes.map((participant) => participant.user_id),
-		);
-		for (const id of slotAssignments.keys()) {
-			if (!currentIds.has(id)) slotAssignments.delete(id);
-		}
-		for (const id of lastPromotion.keys()) {
-			if (!currentIds.has(id)) lastPromotion.delete(id);
-		}
-	};
+  const projection = shallowRef<{
+    display: DisplayParticipantsResult
+    slots: Map<string, number>
+    vacancies: number[]
+    overflow: number | undefined
+  }>()
+  watchEffect(
+    () => {
+      const remotes = Object.values(stripParticipants.value || {})
+      const pinnedParticipantIds = [...new Set(getPinnedParticipantId())].filter((id) =>
+        remotes.some((p) => p.user_id === id),
+      )
+      const remoteCapacity = getRemoteCapacity(remotes.length, pinnedParticipantIds)
 
-	const getCurrentlyVisibleIds = (remoteCapacity: number): Set<string> => {
-		const currentlyVisible = new Set<string>();
-		for (const [id, slot] of slotAssignments.entries()) {
-			if (slot < remoteCapacity) currentlyVisible.add(id);
-		}
-		return currentlyVisible;
-	};
+      const stableSpeakers = layoutDeps.stableSpeakerIds.value || []
+      const activeSpeakers = layoutDeps.activeSpeakerIds.value || []
+      const activeSpeakerSet = new Set<string>(activeSpeakers)
+      const stableSpeakerSet = new Set<string>(stableSpeakers)
+      const raisedHands = layoutDeps.raisedHands.value || {}
 
-	const sortRemotesByPriority = (
-		remotes: Participant[],
-		priorityMap: Map<string, number>,
-		currentlyVisible: Set<string>,
-		raisedHands: Record<string, string>,
-	): Participant[] => {
-		return [...remotes].sort((left, right) => {
-			const leftPriority = priorityMap.get(left.user_id) ?? 4;
-			const rightPriority = priorityMap.get(right.user_id) ?? 4;
-			if (leftPriority !== rightPriority) return leftPriority - rightPriority;
+      const priorityMap = buildPriorityMap(remotes, activeSpeakerSet, stableSpeakerSet, raisedHands)
+      const ranking = new Map(
+        (layoutDeps.sharedStageParticipantIds?.value ?? []).map((id, index) => [id, index]),
+      )
+      const sortedRemotes = [...remotes].sort((a, b) => {
+        if (ranking.size)
+          return (
+            (ranking.get(a.user_id) ?? Number.MAX_SAFE_INTEGER) -
+              (ranking.get(b.user_id) ?? Number.MAX_SAFE_INTEGER) ||
+            (a.user_id < b.user_id ? -1 : a.user_id > b.user_id ? 1 : 0)
+          )
+        return (
+          (priorityMap.get(a.user_id) ?? 6) - (priorityMap.get(b.user_id) ?? 6) ||
+          (raisedHands[a.user_id] ?? '').localeCompare(raisedHands[b.user_id] ?? '') ||
+          (a.user_id < b.user_id ? -1 : a.user_id > b.user_id ? 1 : 0)
+        )
+      })
+      const partitioned = partitionVisibleAndHidden(
+        sortedRemotes,
+        remoteCapacity,
+        pinnedParticipantIds,
+      )
 
-			// Raised hands form the same earliest-first queue as the People panel.
-			if (raisedHands[left.user_id] && raisedHands[right.user_id]) {
-				const handOrder =
-					new Date(raisedHands[left.user_id]).getTime() -
-					new Date(raisedHands[right.user_id]).getTime();
-				if (handOrder) return handOrder;
-			}
+      const pins = new Set(pinnedParticipantIds)
+      const strip = partitioned.list.filter((p) => !pins.has(p.user_id))
+      const presentationCapacity = strip.length
+        ? sortedRemotes.findIndex((p) => p.user_id === strip[strip.length - 1].user_id) + 1
+        : 0
+      const order = layoutDeps.sharedStagePresentationOrders?.value[presentationCapacity]
+      if (order) {
+        const positions = new Map(order.map((id, index) => [id, index]))
+        partitioned.list.sort(
+          (a, b) => (positions.get(a.user_id) ?? Infinity) - (positions.get(b.user_id) ?? Infinity),
+        )
+      }
+      const key = JSON.stringify([pinnedTiles.value, maxVisibleTiles.value, extraTiles.value])
+      stripSlots.clear()
+      vacancies = []
+      if (key !== personalLayoutKey || !pinnedTiles.value.length) {
+        personalSlots = []
+        personalOverflowSlot = undefined
+      }
+      personalLayoutKey = key
+      if (pinnedTiles.value.length) {
+        const selected = partitioned.list.filter((p) => !pins.has(p.user_id))
+        const selectedIds = new Set(selected.map((p) => p.user_id))
+        personalSlots = personalSlots.map((id) => (id && selectedIds.has(id) ? id : undefined))
+        if (!partitioned.extra) personalOverflowSlot = undefined
+        for (const participant of selected) {
+          if (personalSlots.includes(participant.user_id)) continue
+          const vacancy = personalSlots.findIndex(
+            (id, index) => id === undefined && index !== personalOverflowSlot,
+          )
+          if (vacancy < 0) personalSlots.push(participant.user_id)
+          else personalSlots[vacancy] = participant.user_id
+        }
+        if (partitioned.extra && personalOverflowSlot === undefined) {
+          const vacancy = personalSlots.indexOf(undefined)
+          personalOverflowSlot = vacancy < 0 ? personalSlots.length : vacancy
+          if (vacancy < 0) personalSlots.push(undefined)
+        }
+        for (let index = personalSlots.length - 1; index >= 0; index--) {
+          if (personalSlots[index] !== undefined || index === personalOverflowSlot) continue
+          personalSlots.splice(index, 1)
+          if (personalOverflowSlot !== undefined && personalOverflowSlot > index)
+            personalOverflowSlot--
+        }
+        personalSlots.forEach((id, index) => {
+          if (id) stripSlots.set(id, index)
+          else if (index !== personalOverflowSlot) vacancies.push(index)
+        })
+        const byId = new Map(selected.map((p) => [p.user_id, p]))
+        partitioned.list = [
+          ...personalSlots.flatMap((id) => (id ? [byId.get(id)!] : [])),
+          ...pinnedParticipantIds.map((id) => participants.value[id]),
+        ]
+      }
+      projection.value = {
+        display: partitioned,
+        slots: new Map(stripSlots),
+        vacancies,
+        overflow: personalOverflowSlot,
+      }
+    },
+    { flush: 'sync' },
+  )
+  const displayParticipants = computed(() => projection.value!.display)
 
-			const leftVisible = currentlyVisible.has(left.user_id);
-			const rightVisible = currentlyVisible.has(right.user_id);
-			if (leftVisible !== rightVisible) return leftVisible ? -1 : 1;
+  const vacantStripSlots = computed(() => {
+    return projection.value!.vacancies
+  })
 
-			// Among equally ranked visible tiles, retain the most recently
-			// promoted one instead of always evicting the same physical slot.
-			if (leftVisible && rightVisible) {
-				const promotionOrder =
-					(lastPromotion.get(right.user_id) ?? 0) -
-					(lastPromotion.get(left.user_id) ?? 0);
-				if (promotionOrder) return promotionOrder;
-			}
+  const overflowSlotIndex = computed(() => {
+    const { list, hidden } = displayParticipants.value
+    return projection.value!.overflow ?? list.length + hidden.length
+  })
 
-			const leftSlot = slotAssignments.get(left.user_id) ?? 9999;
-			const rightSlot = slotAssignments.get(right.user_id) ?? 9999;
-			if (leftSlot !== rightSlot) return leftSlot - rightSlot;
+  const visibleTileCount = computed<number>(
+    () =>
+      localTileCount +
+      extraTiles.value +
+      displayParticipants.value.list.length +
+      vacantStripSlots.value.length +
+      (displayParticipants.value.extra > 0 ? 1 : 0),
+  )
 
-			return left.user_id.localeCompare(right.user_id);
-		});
-	};
+  const gridColumns = computed<number>(() => {
+    if (mode.value === 'sidebar') {
+      if (isMobile.value) return 1
+      return sidebarColumns.value
+    }
+    const count = visibleTileCount.value
+    if (count <= 0) return 1
+    if (isMobile.value && count === 2) return 1
+    return Math.min(maxColumns.value, Math.ceil(Math.sqrt(count)))
+  })
 
-	const ensurePinnedParticipantVisible = (
-		visibleRemotes: Participant[],
-		remotes: Participant[],
-		pinnedParticipantIds: string[],
-		remoteCapacity: number,
-	): Participant[] => {
-		if (pinnedParticipantIds.length === 0 || remoteCapacity <= 0)
-			return visibleRemotes;
+  const allParticipants = computed<LayoutParticipant[]>(() => {
+    const { list, hidden } = displayParticipants.value
 
-		const newVisible = [...visibleRemotes];
+    const visible: LayoutParticipant[] = list.map((p, idx) => ({
+      ...p,
+      isVisible: true,
+      slotIndex: projection.value!.slots.get(p.user_id) ?? idx,
+    }))
 
-		for (const pinnedId of pinnedParticipantIds) {
-			const isPinnedVisible = newVisible.some((p) => p.user_id === pinnedId);
+    const invisible: LayoutParticipant[] = hidden.map((p, idx) => ({
+      ...p,
+      isVisible: false,
+      slotIndex: list.length + idx,
+    }))
 
-			if (!isPinnedVisible) {
-				const pinnedParticipant = remotes.find((p) => p.user_id === pinnedId);
-				if (pinnedParticipant) {
-					if (newVisible.length >= remoteCapacity) {
-						newVisible.pop();
-					}
-					newVisible.unshift(pinnedParticipant);
-				}
-			}
-		}
-		return newVisible;
-	};
+    return [...visible, ...invisible]
+  })
 
-	const partitionVisibleAndHidden = (
-		sortedRemotes: Participant[],
-		remoteCapacity: number,
-		remotes: Participant[],
-		pinnedParticipantId: string[],
-	): DisplayParticipantsResult => {
-		const visibleRemotes = ensurePinnedParticipantVisible(
-			sortedRemotes.slice(0, remoteCapacity),
-			remotes,
-			pinnedParticipantId,
-			remoteCapacity,
-		);
+  const hiddenParticipantsTooltip = computed<string>(() => {
+    const hidden = displayParticipants.value.hidden || []
+    if (!hidden.length) return ''
+    const names = hidden.map((p) => p.user_name || p.user_id)
+    const shown = names.slice(0, 8)
+    const remaining = names.length - shown.length
+    if (remaining > 0) return __('{0} and {1} more', [shown.join(', '), remaining])
+    if (shown.length === 1) return shown[0]
+    if (shown.length === 2) return __('{0} and {1}', [shown[0], shown[1]])
+    return __('{0} and {1}', [shown.slice(0, -1).join(', '), shown[shown.length - 1]])
+  })
 
-		const visibleIds = new Set(
-			visibleRemotes.map((participant) => participant.user_id),
-		);
-		const hidden = sortedRemotes.filter(
-			(participant) => !visibleIds.has(participant.user_id),
-		);
-
-		return {
-			list: visibleRemotes,
-			hidden,
-			extra: hidden.length,
-		};
-	};
-
-	const assignStableSlots = (
-		visibleRemotes: Participant[],
-		slotLimit: number,
-	) => {
-		const usedSlots = new Set<number>();
-		const newSlotAssignments = new Map<string, number>();
-
-		for (const participant of visibleRemotes) {
-			const existingSlot = slotAssignments.get(participant.user_id);
-			if (
-				existingSlot !== undefined &&
-				existingSlot < slotLimit &&
-				!usedSlots.has(existingSlot)
-			) {
-				newSlotAssignments.set(participant.user_id, existingSlot);
-				usedSlots.add(existingSlot);
-			}
-		}
-
-		let nextFreeSlot = 0;
-		for (const participant of visibleRemotes) {
-			if (newSlotAssignments.has(participant.user_id)) continue;
-			while (usedSlots.has(nextFreeSlot)) nextFreeSlot++;
-			newSlotAssignments.set(participant.user_id, nextFreeSlot);
-			usedSlots.add(nextFreeSlot);
-			nextFreeSlot++;
-		}
-
-		slotAssignments = newSlotAssignments;
-
-		return [...visibleRemotes].sort((left, right) => {
-			const leftSlot = newSlotAssignments.get(left.user_id) ?? 999;
-			const rightSlot = newSlotAssignments.get(right.user_id) ?? 999;
-			return leftSlot - rightSlot;
-		});
-	};
-
-	// ── Display participants ──────────────────────────────────────────────────
-
-	const displayParticipants = computed<DisplayParticipantsResult>(() => {
-		const remotes = Object.values(stripParticipants.value || {});
-		const pinnedParticipantIds = getPinnedParticipantId();
-		const remoteCapacity = getRemoteCapacity(
-			remotes.length,
-			pinnedParticipantIds,
-		);
-
-		const stableSpeakers = layoutDeps.stableSpeakerIds.value || [];
-		const activeSpeakers = layoutDeps.activeSpeakerIds.value || [];
-		const activeSpeakerSet = new Set<string>(activeSpeakers);
-		const stableSpeakerSet = new Set<string>(stableSpeakers);
-		const raisedHands = layoutDeps.raisedHands.value || {};
-
-		const priorityMap = buildPriorityMap(
-			remotes,
-			activeSpeakerSet,
-			stableSpeakerSet,
-			raisedHands,
-		);
-		pruneSlotAssignments(remotes);
-		const currentlyVisible = getCurrentlyVisibleIds(remoteCapacity);
-		promotionSequence++;
-		for (const id of currentlyVisible) {
-			const previousPriority = previousPriorities.get(id);
-			const currentPriority = priorityMap.get(id);
-			if (
-				previousPriority !== undefined &&
-				currentPriority !== undefined &&
-				currentPriority < previousPriority
-			) {
-				lastPromotion.set(id, promotionSequence);
-			}
-		}
-		const sortedRemotes = sortRemotesByPriority(
-			remotes,
-			priorityMap,
-			currentlyVisible,
-			raisedHands,
-		);
-		const partitioned = partitionVisibleAndHidden(
-			sortedRemotes,
-			remoteCapacity,
-			remotes,
-			pinnedParticipantIds,
-		);
-
-		for (const participant of partitioned.list) {
-			if (!currentlyVisible.has(participant.user_id)) {
-				lastPromotion.set(participant.user_id, promotionSequence);
-			}
-		}
-		previousPriorities = priorityMap;
-
-		return {
-			...partitioned,
-			list: assignStableSlots(partitioned.list, remoteCapacity),
-		};
-	});
-
-	const visibleTileCount = computed<number>(
-		() =>
-			localTileCount +
-			extraTiles.value +
-			displayParticipants.value.list.length +
-			(displayParticipants.value.extra > 0 ? 1 : 0),
-	);
-
-	const gridColumns = computed<number>(() => {
-		if (mode.value === "sidebar") {
-			if (isMobile.value) return 1;
-			const pinnedParticipantIds = new Set(getPinnedParticipantId());
-			const stripTileCount =
-				visibleTileCount.value -
-				displayParticipants.value.list.filter((participant) =>
-					pinnedParticipantIds.has(participant.user_id),
-				).length;
-			return Math.min(stripTileCount > 4 ? 2 : 1, sidebarMaxColumns.value);
-		}
-		const count = visibleTileCount.value;
-		if (count <= 0) return 1;
-		if (isMobile.value && count === 2) return 1;
-		return Math.min(maxColumns.value, Math.ceil(Math.sqrt(count)));
-	});
-
-	const allParticipants = computed<LayoutParticipant[]>(() => {
-		const { list, hidden } = displayParticipants.value;
-
-		const visible: LayoutParticipant[] = list.map((p, idx) => ({
-			...p,
-			isVisible: true,
-			slotIndex: idx,
-		}));
-
-		const invisible: LayoutParticipant[] = hidden.map((p, idx) => ({
-			...p,
-			isVisible: false,
-			slotIndex: list.length + idx,
-		}));
-
-		return [...visible, ...invisible];
-	});
-
-	const hiddenParticipantsTooltip = computed<string>(() => {
-		const hidden = displayParticipants.value.hidden || [];
-		if (!hidden.length) return "";
-		const names = hidden.map((p) => p.user_name || p.user_id);
-		const shown = names.slice(0, 8);
-		const remaining = names.length - shown.length;
-		if (remaining > 0) return `${shown.join(", ")} and ${remaining} more`;
-		if (shown.length === 1) return shown[0];
-		if (shown.length === 2) return `${shown[0]} and ${shown[1]}`;
-		return `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
-	});
-
-	return {
-		mode,
-		gridColumns,
-		displayParticipants,
-		allParticipants,
-		visibleTileCount,
-		hiddenParticipantsTooltip,
-	};
+  return {
+    mode,
+    gridColumns,
+    displayParticipants,
+    allParticipants,
+    visibleTileCount,
+    vacantStripSlots,
+    overflowSlotIndex,
+    hiddenParticipantsTooltip,
+  }
 }

@@ -1,0 +1,91 @@
+import { describe, expect, it, vi } from 'vitest'
+import { ref } from 'vue'
+
+import { COL_HEADER_H } from '../../canvas/constants.js'
+import { createChartEngine } from '../../engine/charts.js'
+import type { Rect } from '../../engine/types'
+import { useChartIntegration } from './useChartIntegration.js'
+
+const NO_VALUES: string[] = []
+
+function setup({
+  viewportW = 1400,
+  readRange = vi.fn(async () => ({ displays: [] })),
+  usedCellIds = NO_VALUES,
+} = {}) {
+  const chart = createChartEngine()
+  const grid = {
+    getSelection: () => null,
+    getCellRect: (r: number, c: number) => ({
+      x: 50 + 100 * c,
+      y: 24 + 24 * r,
+      width: 100,
+      height: 24,
+    }),
+    getViewportSize: () => ({ w: viewportW, h: 800 }),
+  }
+  const ui = useChartIntegration({
+    chart,
+    readRange,
+    currentSheet: ref('Sheet1'),
+    contextMenu: { open: false },
+    history: { push: vi.fn() },
+    isDirty: ref(false),
+    getGrid: () => grid,
+    usedCellIds: () => usedCellIds,
+  })
+  const insert = (sourceRange: string) => {
+    ui.onChartConfirm({ type: 'bar', sourceSheet: 'Sheet1', sourceRange })
+    return chart.list().at(-1)?.position
+  }
+  return { insert, ui }
+}
+
+describe('a new chart', () => {
+  it('goes beside its data, level with the first row', () => {
+    const { insert } = setup()
+    expect(insert('A1:B6')).toMatchObject({ x: 50 + 200 + 16, y: COL_HEADER_H })
+  })
+
+  it('goes below its data when there is no room to the right', () => {
+    const { insert } = setup({ viewportW: 700 })
+    expect(insert('C2:F6')).toMatchObject({ x: 50 + 200, y: 24 + 24 * 6 + 16 })
+  })
+
+  it('goes past values to the right of its data', () => {
+    const { insert } = setup({ usedCellIds: ['A1', 'B6', 'C1', 'D3'] })
+    expect(insert('A1:B6')).toMatchObject({ x: 50 + 400 + 16, y: COL_HEADER_H })
+  })
+
+  it('ignores values outside the cells it covers', () => {
+    const { insert } = setup({ usedCellIds: ['H1', 'C20'] })
+    expect(insert('A1:B6')).toMatchObject({ x: 50 + 200 + 16, y: COL_HEADER_H })
+  })
+
+  it('a second chart on the same data is offset, not stacked', () => {
+    const { insert } = setup()
+    const a = insert('A1:B6')
+    const b = insert('A1:B6')
+    expect(b?.x).toBeGreaterThan(a?.x ?? 0)
+    expect(b?.y).toBeGreaterThan(a?.y ?? 0)
+  })
+})
+
+describe('a chart source', () => {
+  it('reads the data with its number formats once, for every chart type', async () => {
+    const readRange = vi.fn(async (_sn: string, _rect: Rect) => ({
+      displays: [['Day'], ['12/9/2025']],
+      numFmts: [['general'], ['m/d/yyyy']],
+    }))
+    const { ui } = setup({ readRange })
+    expect(ui.getSource('Sheet1', 'A1:A2')).toEqual({ matrix: [], numFmts: null })
+    await vi.waitFor(() =>
+      expect(ui.getSource('Sheet1', 'A1:A2')).toEqual({
+        matrix: [['Day'], ['12/9/2025']],
+        numFmts: [['general'], ['m/d/yyyy']],
+      }),
+    )
+    expect(readRange).toHaveBeenCalledOnce()
+    expect(readRange).toHaveBeenLastCalledWith('Sheet1', { r0: 0, c0: 0, r1: 1, c1: 0 })
+  })
+})

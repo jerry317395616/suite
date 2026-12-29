@@ -1,132 +1,141 @@
 <template>
-	<!-- Sticky rather than fixed: fixed positions against the layout viewport, which on iOS still spans
-	     the screen with the keyboard up, so the toolbar had to be chased into place with a JS-computed
-	     `bottom` — a frame behind every pan, which is what made it judder. Sticking to the bottom of the
-	     scroller needs no measuring: the scroller already ends at the keyboard. -->
-	<div :class="{ 'bg-surface-base sticky bottom-0 z-20': isMobile }">
-		<!-- One line, always. Wrapping was decided on the groups' natural widths — nothing shrank
-		     first — so a container any narrower than the two of them together dropped Discard and
-		     Send onto a second row, and the docked composer's width was pinned to whatever kept that
-		     from happening. Held on one line, the editor buttons give up the space instead: their
-		     row is a scroller already, and Send stays where the eye expects it. -->
-		<div
-			class="flex justify-between gap-2 overflow-hidden pt-2.5"
-			:class="{ 'pb-2.5': isMobile }"
-		>
-			<!-- Text editor buttons -->
-			<!-- frappe-ui's TextEditorMenu pads its own row by 4px and each button by another 4, so
-			     left alone the toolbar sits 8px in from the fields and body above it. -ml-1 cancels
-			     the row's half: the buttons' boxes then start on the content axis, so the pressed
-			     state lines up with the column instead of hanging off it. The glyphs stay 4px in,
-			     which is the price of squaring the boxes — -ml-2 buys the reverse. -->
-			<div
-				class="flex items-center gap-1 overflow-x-auto"
-				:class="isMobile ? 'px-3' : '-ml-1'"
-			>
-				<TextEditorFixedMenu :buttons class="!bg-inherit" />
-				<EmojiPicker
-					v-if="!isMobile"
-					v-slot="{ toggle }"
-					@update:model-value="emit('appendEmoji', $event)"
-				>
-					<Button variant="ghost" class="max-h-6 max-w-6" @click="toggle()">
-						<template #icon>
-							<Laugh class="icon" />
-						</template>
-					</Button>
-				</EmojiPicker>
-				<Button variant="ghost" class="max-h-6 max-w-6" @click="fileInput?.click()">
-					<template #icon>
-						<Paperclip class="icon" />
-					</template>
-				</Button>
-				<input
-					ref="fileInput"
-					type="file"
-					class="hidden"
-					multiple
-					@change="onFilesSelected"
-				/>
-			</div>
+  <div :class="{ 'bg-surface-base sticky bottom-0 z-20': isMobile }">
+    <div class="flex items-center gap-2 overflow-hidden pt-2.5" :class="{ 'pb-2.5': isMobile }">
+      <div v-if="!isMobile" class="flex shrink-0 items-center">
+        <Button
+          variant="solid"
+          :label="__('Send')"
+          :tooltip="__('Send ({0}+Enter)', [modifier])"
+          :disabled="isRecipientsEmpty || isUploading"
+          :loading="isSending"
+          class="!rounded-r-none !pr-2"
+          @click="emit('sendMail')"
+        />
+        <Dropdown :options="sendOptions">
+          <Button
+            variant="solid"
+            :aria-label="__('Schedule send')"
+            :tooltip="__('Schedule send ({0}+Shift+Enter)', [modifier])"
+            :disabled="isRecipientsEmpty || isUploading"
+            class="!rounded-l-none border-l border-white/20 dark:border-black/20"
+          >
+            <template #icon>
+              <span class="lucide-chevron-down h-4 w-4" aria-hidden="true" />
+            </template>
+          </Button>
+        </Dropdown>
+      </div>
+      <template v-if="!isMobile">
+        <ComposeReminderButton
+          :remind-at
+          @remind="(at: string) => emit('remind', at)"
+          @clear="emit('clearRemind')"
+        />
+        <div class="h-4 w-0.5 shrink-0 border-l" />
+      </template>
+      <div class="flex min-w-0 items-center gap-1 overflow-x-auto" :class="{ 'px-3': isMobile }">
+        <EditorFixedMenu :items="menu" class="shrink-0" />
+        <EmojiPicker v-if="!isMobile" @select="emit('appendEmoji', $event)">
+          <Button
+            variant="ghost"
+            class="max-h-6 max-w-6"
+            :tooltip="__('Insert emoji')"
+            :aria-label="__('Insert emoji')"
+          >
+            <template #icon>
+              <span class="lucide-laugh text-ink-gray-8 h-4 w-4" aria-hidden="true" />
+            </template>
+          </Button>
+        </EmojiPicker>
+        <ComposeAttachMenu
+          @select-files="(files: File[]) => emit('selectFiles', files)"
+          @attach-from-drive="emit('attachFromDrive')"
+        >
+          <Button
+            variant="ghost"
+            class="max-h-6 max-w-6"
+            :tooltip="__('Attach')"
+            :aria-label="__('Attach')"
+          >
+            <template #icon>
+              <span class="lucide-paperclip text-ink-gray-8 h-4 w-4" aria-hidden="true" />
+            </template>
+          </Button>
+        </ComposeAttachMenu>
+      </div>
 
-			<!-- Send & Discard -->
-			<!-- shrink-0: whatever the line is short of comes off the scrolling button row, never
-			     off the two things the toolbar is for. -->
-			<div v-if="!isMobile" class="ml-auto flex shrink-0 items-center space-x-2">
-				<Button
-					:label="__('Discard')"
-					:tooltip="__('Discard ({0}+D)', [modifier])"
-					:icon-left="Trash2"
-					@click="emit('discardMail')"
-				/>
-				<!-- Split button: one pill, the 1px gap shows the toolbar background as the divider. -->
-				<div class="flex items-center gap-px">
-					<Button
-						variant="solid"
-						:label="__('Send')"
-						:tooltip="__('Send ({0}+Enter)', [modifier])"
-						:icon-left="SendHorizontal"
-						:disabled="isRecipientsEmpty || isUploading"
-						class="!rounded-r-none"
-						@click="emit('sendMail')"
-					/>
-					<Dropdown :options="sendOptions">
-						<Button
-							variant="solid"
-							:tooltip="__('Schedule send ({0}+Shift+Enter)', [modifier])"
-							:disabled="isRecipientsEmpty || isUploading"
-							class="!rounded-l-none"
-						>
-							<template #icon>
-								<ChevronDown class="h-4 w-4" />
-							</template>
-						</Button>
-					</Dropdown>
-				</div>
-			</div>
-		</div>
-	</div>
+      <Button
+        v-if="saveFailed"
+        variant="ghost"
+        theme="red"
+        class="ml-auto shrink-0"
+        :label="__('Not saved · Retry')"
+        @click="emit('retrySave')"
+      />
+      <Button
+        v-if="!isMobile"
+        variant="ghost"
+        class="shrink-0"
+        :class="{ 'ml-auto': !saveFailed }"
+        :aria-label="__('Discard')"
+        :tooltip="__('Discard ({0}+D)', [modifier])"
+        @click="emit('discardMail')"
+      >
+        <template #icon><span class="lucide-trash-2 size-4" aria-hidden="true" /></template>
+      </Button>
+    </div>
+  </div>
 </template>
 <script setup lang="ts">
-import { computed, useTemplateRef } from 'vue'
-import { CalendarClock, ChevronDown, Laugh, Paperclip, SendHorizontal, Trash2 } from 'lucide-vue-next'
 import { Button, Dropdown } from 'frappe-ui'
-import { TextEditorFixedMenu } from 'frappe-ui/experimental'
+import { EditorFixedMenu } from 'frappe-ui/editor'
+import { computed, watch } from 'vue'
 
+import ComposeAttachMenu from '@/apps/mail/components/ComposeAttachMenu.vue'
+import ComposeReminderButton from '@/apps/mail/components/ComposeReminderButton.vue'
 import { isMac } from '@/apps/mail/utils'
-import { useScreenSize, useTextEditorButtons } from '@/apps/mail/utils/composables'
-import EmojiPicker from '@/apps/mail/components/EmojiPicker.vue'
+import { useScreenSize } from '@/apps/mail/utils/composables'
+import { useEditorMenu } from '@/apps/mail/utils/editorMenu'
+import EmojiPicker from '@/platform/emoji-picker/EmojiPicker.vue'
+import { prepareEmojiPicker } from '@/platform/emoji-picker/prepareEmojiPicker'
 
-const { isRecipientsEmpty, isUploading } = defineProps<{
-	isRecipientsEmpty: boolean
-	isUploading?: boolean
+const { isRecipientsEmpty, isUploading, isSending, saveFailed, remindAt } = defineProps<{
+  isRecipientsEmpty: boolean
+  isUploading?: boolean
+  isSending?: boolean
+  saveFailed?: boolean
+  remindAt?: string
 }>()
 
-const emit = defineEmits(['appendEmoji', 'selectFiles', 'discardMail', 'sendMail', 'scheduleSend'])
+const emit = defineEmits([
+  'appendEmoji',
+  'selectFiles',
+  'attachFromDrive',
+  'discardMail',
+  'sendMail',
+  'scheduleSend',
+  'remind',
+  'clearRemind',
+  'retrySave',
+])
 
 const modifier = computed(() => (isMac ? '⌘' : 'Ctrl'))
 
 const sendOptions = [
-	{
-		label: __('Schedule send'),
-		icon: CalendarClock,
-		onClick: () => emit('scheduleSend'),
-	},
+  {
+    label: __('Schedule send'),
+    icon: 'lucide-calendar-clock',
+    onClick: () => emit('scheduleSend'),
+  },
 ]
 
 const { isMobile } = useScreenSize()
-const { buttons } = useTextEditorButtons(() => true)
-
-const fileInput = useTemplateRef('fileInput')
-
-const onFilesSelected = async (e: Event) => {
-	const input = e.target as HTMLInputElement
-	const files = Array.from(input.files ?? [])
-	if (!files.length) return
-
-	emit('selectFiles', files)
-	input.value = ''
-}
+watch(
+  isMobile,
+  (mobile) => {
+    if (!mobile) void prepareEmojiPicker()
+  },
+  { immediate: true },
+)
+const menu = useEditorMenu(() => true)
 </script>
-
-<!-- todo: file upload -> discard race condition (draft saved) -->

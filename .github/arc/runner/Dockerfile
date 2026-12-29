@@ -9,26 +9,13 @@ WORKDIR /warm
 
 RUN corepack enable && corepack prepare yarn@1.22.22 --activate
 
-COPY package.json yarn.lock root/
-COPY frontend/package.json root/frontend/
 COPY e2e/package.json e2e/yarn.lock e2e/
-COPY suite/meet/sfu-server/package.json suite/meet/sfu-server/yarn.lock sfu/
 
-RUN yarn config set yarn-offline-mirror /tmp/suite-yarn-mirror \
-    && yarn --cwd root install --frozen-lockfile --ignore-scripts --non-interactive --production=false \
-    && mkdir -p root/frontend/node_modules /var/cache/suite-node-modules \
-    && (cd root && { node --version; yarn --version; sha256sum package.json yarn.lock frontend/package.json; } \
-        | sha256sum | cut -d ' ' -f 1) \
-        > /var/cache/suite-node-modules/key \
-    && tar -C root -cf - node_modules frontend/node_modules \
-        | gzip -1 > /var/cache/suite-node-modules/node_modules.tar.gz \
-    && rm -rf root/node_modules root/frontend/node_modules /tmp/suite-yarn-mirror /tmp/yarn-cache \
-    && yarn config set yarn-offline-mirror /var/cache/yarn-mirror \
+RUN yarn config set yarn-offline-mirror /var/cache/yarn-mirror \
     && yarn --cwd e2e install --frozen-lockfile --ignore-scripts --non-interactive --production=false \
-    && yarn --cwd sfu install --frozen-lockfile --ignore-scripts --non-interactive --production=false \
-    && rm -rf e2e/node_modules sfu/node_modules /tmp/yarn-cache
+    && rm -rf e2e/node_modules /tmp/yarn-cache
 
-FROM ghcr.io/actions/actions-runner:2.336.0
+FROM ghcr.io/actions/actions-runner:2.338.2
 
 USER root
 
@@ -102,7 +89,6 @@ RUN mkdir -p /tmp/python-toolcache \
     && chown -R runner:runner "$RUNNER_TOOL_CACHE"
 
 COPY --from=yarn-cache --chown=runner:runner /var/cache/yarn-mirror/ /var/cache/yarn-mirror/
-COPY --from=yarn-cache --chown=runner:runner /var/cache/suite-node-modules/ /var/cache/suite-node-modules/
 COPY --chown=runner:runner pyproject.toml /tmp/suite-cache/pyproject.toml
 
 RUN mkdir -p /var/cache/yarn "$UV_CACHE_DIR" \
@@ -113,9 +99,29 @@ RUN "$PYTHON_ROOT/bin/python" -m pip install "frappe-bench==$FRAPPE_BENCH_VERSIO
 
 USER runner
 
-RUN bench init --skip-redis-config-generation --skip-assets --python "$PYTHON_ROOT/bin/python" /tmp/frappe-bench \
+ARG PILOT_VERSION=v1.0.0-rc.5
+RUN curl -fsSL https://raw.githubusercontent.com/frappe/pilot/develop/install.sh \
+    | sh -s -- --ci --version "$PILOT_VERSION"
+ENV PATH="/home/runner/pilot/bin:/home/runner/.local/bin:${PATH}"
+RUN pilot --version
+
+RUN pilot new frappe-bench --frappe-branch develop --database sqlite \
+    && pilot -b frappe-bench set-bench-config admin_allow_site_to_pilot_communication false \
+    && pilot -b frappe-bench set-bench-config watch_apps_js false \
+    && pilot -b frappe-bench set-bench-config lite_mode_enabled false \
+    && pilot -b frappe-bench set-bench-config reload_python false \
+    && pilot -b frappe-bench init \
+    && pilot -b frappe-bench set-bench-config db_type mariadb \
+    && pilot -b frappe-bench set-bench-config mariadb_existing true \
+    && pilot -b frappe-bench set-bench-config mariadb_host 127.0.0.1 \
+    && pilot -b frappe-bench set-bench-config mariadb_port 3306 \
+    && pilot -b frappe-bench set-bench-config mariadb_admin_user root \
+    && pilot -b frappe-bench set-bench-config mariadb_password root \
+    && jq 'del(.db_type) + {db_host: "127.0.0.1", db_port: 3306}' \
+        /home/runner/pilot/benches/frappe-bench/sites/common_site_config.json > /tmp/csc.json \
+    && mv /tmp/csc.json /home/runner/pilot/benches/frappe-bench/sites/common_site_config.json \
     && uv pip compile --quiet /tmp/suite-cache/pyproject.toml -o /tmp/suite-cache/requirements.txt \
     && grep -v '^-e ' /tmp/suite-cache/requirements.txt > /tmp/suite-cache/dependencies.txt \
-    && uv pip install --quiet --target /tmp/suite-cache/packages -r /tmp/suite-cache/dependencies.txt \
+    && uv pip install --quiet --python /home/runner/pilot/benches/frappe-bench/env/bin/python -r /tmp/suite-cache/dependencies.txt \
     && uv cache prune --ci \
-    && rm -rf /tmp/frappe-bench /tmp/suite-cache /var/cache/yarn/* /home/runner/.cache/puccinialin
+    && rm -rf /tmp/suite-cache /var/cache/yarn/* /home/runner/.cache/puccinialin /home/runner/pilot/benches/frappe-bench/logs/*

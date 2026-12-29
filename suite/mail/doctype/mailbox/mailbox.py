@@ -131,7 +131,7 @@ def parse_mailbox_name(name: str) -> tuple[str, str]:
     return account, id
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_delete(names: JSONList[str]) -> None:
     """Deletes multiple mailboxes given their names."""
 
@@ -146,7 +146,7 @@ def bulk_delete(names: JSONList[str]) -> None:
     frappe.msgprint(_("Mailboxes deleted successfully."), alert=True)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_mailbox(
     account: str,
     name: str,
@@ -196,11 +196,11 @@ def get_mailbox(account: str, id: str, raise_exception: bool = False) -> dict | 
     if raise_exception:
         frappe.throw(
             _("Mailbox with ID {0} not found in account {1}.").format(frappe.bold(id), frappe.bold(account)),
-            title=_("Mailbox Not Found"),
+            title=_("Folder Not Found"),
         )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_mailbox(
     account: str,
     id: str,
@@ -214,7 +214,7 @@ def update_mailbox(
 
     title = _("Mailbox Update Error")
     if parent and id == parent:
-        frappe.throw(_("Mailbox cannot be a parent of itself."), title=title)
+        frappe.throw(_("A folder cannot be inside itself."), title=title)
 
     mailbox = {
         "name": name,
@@ -238,7 +238,7 @@ def update_mailbox(
     invalidate_jmap_mailboxes_cache(account)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def delete_mailboxes(account: str, ids: list[str], remove_emails: bool = True) -> None:
     """Deletes a mailbox for the given account by its ID."""
 
@@ -262,8 +262,6 @@ def delete_mailboxes(account: str, ids: list[str], remove_emails: bool = True) -
                 title=_("Mailbox Deletion Error"),
             )
     finally:
-        # Drop the stale list so later lookups (e.g. sieve regeneration) don't see a deleted
-        # mailbox - also after a refusal, which can follow mailboxes that were deleted.
         _drop_cached_mailboxes(account)
 
 
@@ -297,7 +295,7 @@ def fetch_mailboxes(account: str, page: int = 1, limit: int | None = 10) -> list
     return sorted_mailboxes[start:end]
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_mailbox_position(
     account: str, target_mailbox_id: str, prior_mailbox_id: str | None = None
 ) -> None:
@@ -316,13 +314,11 @@ def update_mailbox_position(
         mailboxes.pop(index[target_mailbox_id])
         index = {m["id"]: i for i, m in enumerate(mailboxes)}
 
-        # Prior mailbox is None, place at start
         if prior_mailbox_id is None:
             lower = None
             upper = mailboxes[0]["sortOrder"] if mailboxes else None
             insert_index = 0
 
-        # Prior mailbox is specified, place after it
         else:
             if prior_mailbox_id not in index:
                 frappe.throw(_("Prior mailbox ID {0} not found.").format(frappe.bold(prior_mailbox_id)))
@@ -332,24 +328,19 @@ def update_mailbox_position(
             insert_index = prior_index + 1
             upper = mailboxes[insert_index]["sortOrder"] if insert_index < len(mailboxes) else None
 
-        # Case - 1: Both lower and upper bounds exist and have enough gap, create in between
         if lower is not None and upper is not None and upper - lower > MINIMUM_MAILBOX_GAP:
             new_sort = (lower + upper) // 2
             return {target_mailbox_id: new_sort}
 
-        # Case - 2: Only lower bound exists, place after it
         if lower is not None and upper is None:
             return {target_mailbox_id: lower + DEFAULT_MAILBOX_GAP}
 
-        # Case - 3: Only upper bound exists, place before it
         if lower is None and upper is not None:
             return {target_mailbox_id: upper - DEFAULT_MAILBOX_GAP}
 
-        # Case - 4: Neither bound exists, place at start
         if lower is None and upper is None:
             return {target_mailbox_id: 0}
 
-        # If there is no gap, rebalance
         start = max(0, insert_index - REBALANCE_MAILBOX_WINDOW)
         end = min(len(mailboxes), insert_index + REBALANCE_MAILBOX_WINDOW)
 
@@ -408,13 +399,9 @@ def update_mailbox_position(
             frappe.throw(format_method_error(e), title=title)
 
         if target_mailbox_id not in result.updated:
-            # The mailbox did not move, whatever became of the neighbours renumbered for it.
             frappe.throw(_(format_set_error(result.not_updated.get(target_mailbox_id))), title=title)
 
         if result.not_updated:
-            # Only neighbours, renumbered to make room. A neighbour left at its old sort order
-            # can end up on the wrong side of the mailboxes that took theirs, so the listing
-            # is checked against the one asked for.
             refusals = "\n".join(
                 f"{id}: {format_set_error(error)}" for id, error in result.not_updated.items()
             )
@@ -428,7 +415,6 @@ def update_mailbox_position(
                 )
             log_mail_error("Mailbox Position Update", refusals)
     finally:
-        # The cached mailboxes carry their sort order, and a refusal can follow moves that took.
         _drop_cached_mailboxes(account)
 
 

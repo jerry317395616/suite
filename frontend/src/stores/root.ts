@@ -1,11 +1,5 @@
-import {
-  computed,
-  ref,
-  shallowReactive,
-  toValue,
-  type MaybeRefOrGetter,
-} from 'vue'
 import { defineStore } from 'pinia'
+import { computed, ref, shallowReactive, toValue, type MaybeRefOrGetter } from 'vue'
 
 export interface PaletteCommand {
   id: string
@@ -17,23 +11,13 @@ export interface PaletteCommand {
   keywords?: string[]
   disabled?: boolean
   keepOpen?: boolean
-  run: (context?: {
-    query: string
-    filters?: Record<string, string>
-  }) => void | Promise<void>
+  run: (context?: { query: string; filters?: Record<string, string> }) => void | Promise<void>
 }
 
 export interface PaletteCommandGroup {
   commands: PaletteCommand[]
 }
 
-/**
- * Root suite store: cross-app UI state that the shell and every app share
- * (active app id, global theme, command-palette open state, etc.).
- *
- * Per-app stores live under src/apps/<app>/stores/ and are namespaced; this
- * root store only holds what the shell itself needs.
- */
 export const useRootStore = defineStore('suite-root', () => {
   const theme = ref<'light' | 'dark'>('light')
   const paletteOpen = ref(false)
@@ -50,14 +34,10 @@ export const useRootStore = defineStore('suite-root', () => {
     document.documentElement.setAttribute('data-theme-mode', next)
   }
 
-  function registerPaletteGroups(
-    owner: string,
-    groups: MaybeRefOrGetter<PaletteCommandGroup[]>,
-  ) {
+  function registerPaletteGroups(owner: string, groups: MaybeRefOrGetter<PaletteCommandGroup[]>) {
     paletteRegistrations.set(owner, groups)
     return () => {
-      if (paletteRegistrations.get(owner) === groups)
-        paletteRegistrations.delete(owner)
+      if (paletteRegistrations.get(owner) === groups) paletteRegistrations.delete(owner)
     }
   }
 

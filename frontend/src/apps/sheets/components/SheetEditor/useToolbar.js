@@ -1,23 +1,66 @@
 import { ref } from 'vue'
+
+import { formatPainterOps } from '../../engine/format-painter.js'
 import { formatScope } from '../../engine/format-scope.js'
+import { MARK_CELL_LIMIT, menuMarks as marksOf, NO_MARKS } from './menuMarks'
 
-// getGrid is a getter fn () => grid so the toolbar always has the live reference.
-// markDirty (optional) is called after every mutation so the SheetEditor can
-// trigger autosave — without it, format changes never persist.
-// getScope (optional) returns { rect, totalRows, totalCols } so full-column /
-// full-row selections format at the column/row level instead of per-cell.
-export function useToolbar({ sheet, formats, getGrid, history, selectionIds, getScope, syncFlags, markDirty }) {
+export function useToolbar({
+  currentSheet,
+  formats,
+  getGrid,
+  history,
+  selectionIds,
+  isMergedAway,
+  getScope,
+  syncFlags,
+  markDirty,
+  readEngineFormats,
+  clearEngineFormats,
+  markNumberFormat,
+}) {
   const activeFormat = ref({})
+  const menuMarks = ref(NO_MARKS)
 
-  // Last-action ledger — what F4 replays. Captured by every toolbar mutator
-  // *after* it runs so the record always reflects what was actually applied.
   let lastAction = null
 
+  function markedIds() {
+    const sel = getGrid()?.getSelection?.()
+    if (sel && (sel.r1 - sel.r0 + 1) * (sel.c1 - sel.c0 + 1) > MARK_CELL_LIMIT) return null
+    return selectionIds().filter((id) => !isMergedAway?.(id))
+  }
+
   function refreshActiveFormat() {
-    activeFormat.value = formats.get(
-      getGrid()?.getActiveCell() ?? 'A1',
-      sheet.getCurrentSheet(),
-    )
+    activeFormat.value = formats.get(getGrid()?.getActiveCell() ?? 'A1', currentSheet.value)
+    scheduleMenuMarks()
+  }
+
+  let marksFrame = 0
+  let numberFormatStale = false
+  function scheduleMenuMarks({ numberFormat = false } = {}) {
+    numberFormatStale ||= numberFormat
+    if (marksFrame) return
+    marksFrame = requestAnimationFrame(() => {
+      marksFrame = 0
+      refreshMenuMarks()
+      if (!numberFormatStale) return
+      numberFormatStale = false
+      markNumberFormat?.()
+    })
+  }
+
+  function refreshMenuMarks() {
+    const sn = currentSheet.value
+    const grid = getGrid()
+    const ids = markedIds()
+    const next = ids
+      ? marksOf(
+          ids,
+          (id) => formats.get(id, sn),
+          (id) => grid?.getDrawnAlign?.(id) ?? 'left',
+        )
+      : NO_MARKS
+    const now = menuMarks.value
+    if (Object.keys(next).some((key) => next[key] !== now[key])) menuMarks.value = next
   }
 
   function _captureCells(ids, sn) {
@@ -41,19 +84,8 @@ export function useToolbar({ sheet, formats, getGrid, history, selectionIds, get
     return s ? formatScope(s.rect, s.totalRows, s.totalCols) : { kind: 'cells' }
   }
 
-  // Run a format mutation and record it as an op DIFF — never a full-workbook
-  // snapshot (that deep-clone was ~2s on a 2M-cell sheet, ×50 in the undo
-  // stack: the 10s toolbar INP). The op carries before/after for just the
-  // touched layer; applyOp/revertOp restore it. Full-column / full-row
-  // selections format the column/row LAYER (one entry each) instead of writing
-  // per-cell records — that's what stops "bold the whole sheet" from inflating
-  // the payload to 100MB+ and freezing on apply.
-  //
-  // `ops` supplies the three mutation variants: { cols, rows, cells }.
-  // Post-mutate ordering is preserved (push AFTER mutating) so one undo reverts
-  // one action — reversing it was the old format+type double-undo bug.
   function _formatOp(kind, args, ops) {
-    const sn = sheet.getCurrentSheet()
+    const sn = currentSheet.value
     const scope = _scope()
     const op = { opType: 'format', subSheet: sn }
     if (scope.kind === 'cols') {
@@ -72,6 +104,7 @@ export function useToolbar({ sheet, formats, getGrid, history, selectionIds, get
     }
     history.pushOp(op)
     getGrid()?.render()
+    getGrid()?.refreshEditor?.()
     refreshActiveFormat()
     syncFlags()
     markDirty?.()
@@ -80,9 +113,9 @@ export function useToolbar({ sheet, formats, getGrid, history, selectionIds, get
 
   function toggleFmt(key) {
     _formatOp('toggleFmt', [key], {
-      cols:  (cols, sn) => formats.toggleColumns(cols, key, sn),
-      rows:  (rows, sn) => formats.toggleRows(rows, key, sn),
-      cells: (ids, sn)  => formats.toggleRange(ids, key, sn),
+      cols: (cols, sn) => formats.toggleColumns(cols, key, sn),
+      rows: (rows, sn) => formats.toggleRows(rows, key, sn),
+      cells: (ids, sn) => formats.toggleRange(ids, key, sn),
     })
   }
 
@@ -94,33 +127,76 @@ export function useToolbar({ sheet, formats, getGrid, history, selectionIds, get
     _formatOp('setValign', [valign], _patchOps({ valign }))
   }
 
+  function setFontFamily(fontFamily) {
+    _formatOp('setFontFamily', [fontFamily], _patchOps({ fontFamily }))
+  }
+
   function setColor(key, value) {
     _formatOp('setColor', [key, value], _patchOps({ [key]: value }))
   }
 
-  function clearFormatting() {
+  async function _clearTypedFormats() {
+    const sn = currentSheet.value
+    const sel = getGrid()?.getSelection()
+    const engineFmts = sel && readEngineFormats ? await readEngineFormats(sel, sn) : {}
+    const engineIds = Object.keys(engineFmts)
+    if (engineIds.length) await clearEngineFormats?.(engineIds, sn)
+  }
+
+  async function setNumberFormat(numberFormat) {
+    const ids = selectionIds()
+    if (!numberFormat) await _clearTypedFormats()
+    const apply = (_, sn) => formats.applyToRange(ids, { numberFormat }, sn)
+    _formatOp('setNumberFormat', [numberFormat], { cols: apply, rows: apply, cells: apply })
+  }
+
+  async function paintFormat(source) {
+    if (!source.numberFormat) await _clearTypedFormats()
+    _formatOp('paintFormat', [source], formatPainterOps(formats, source))
+  }
+
+  async function clearFormatting() {
+    await _clearTypedFormats()
     _formatOp('clearFormatting', [], {
-      cols:  (cols, sn) => formats.clearColumns(cols, sn),
-      rows:  (rows, sn) => formats.clearRows(rows, sn),
-      cells: (ids, sn)  => { for (const id of ids) formats.clear(id, sn) },
+      cols: (cols, sn) => formats.clearColumns(cols, sn),
+      rows: (rows, sn) => formats.clearRows(rows, sn),
+      cells: (ids, sn) => {
+        for (const id of ids) formats.clear(id, sn)
+      },
     })
   }
 
-  // Shared mutation triple for "apply this format patch" handlers.
   function _patchOps(patch) {
     return {
-      cols:  (cols, sn) => formats.applyToColumns(cols, patch, sn),
-      rows:  (rows, sn) => formats.applyToRows(rows, patch, sn),
-      cells: (ids, sn)  => formats.applyToRange(ids, patch, sn),
+      cols: (cols, sn) => formats.applyToColumns(cols, patch, sn),
+      rows: (rows, sn) => formats.applyToRows(rows, patch, sn),
+      cells: (ids, sn) => formats.applyToRange(ids, patch, sn),
     }
   }
 
-  function getLastAction() { return lastAction }
-  function recordAction(kind, args) { lastAction = { kind, args } }
+  function getLastAction() {
+    return lastAction
+  }
+  function recordAction(kind, args) {
+    lastAction = { kind, args }
+  }
 
   return {
-    activeFormat, refreshActiveFormat,
-    toggleFmt, setAlign, setValign, setColor, clearFormatting,
-    getLastAction, recordAction,
+    formatOp: _formatOp,
+    activeFormat,
+    menuMarks,
+    markedIds,
+    scheduleMenuMarks,
+    refreshActiveFormat,
+    toggleFmt,
+    setAlign,
+    setValign,
+    setColor,
+    setFontFamily,
+    clearFormatting,
+    setNumberFormat,
+    paintFormat,
+    getLastAction,
+    recordAction,
   }
 }

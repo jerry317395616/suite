@@ -1,102 +1,107 @@
 <template>
-	<!-- Mobile: the filter selector alone, in a row the caller places and borders. The
-	     mailbox's row sits inside a header block (title, auto-delete banner, selection
-	     variant) whose border and loading bar span all of it; All Inboxes has no such
-	     block. So the row owns neither — pass `loading` only where the caller isn't
-	     already rendering a bar of its own. -->
-	<div v-if="isMobile" class="relative flex h-12 items-center px-4">
-		<!-- The selector label carries the active filter ("Unread Mails", …); picking
-		     "All" in the sheet clears it, so no dismissal chip needed. -->
-		<AdaptiveDropdown :options="filterOptions" :title="__('Filter')">
-			<button class="flex min-w-0 items-center gap-1.5 text-base !font-medium">
-				<span class="truncate">{{ title }}</span>
-				<ChevronDown class="text-ink-gray-5 h-4 w-4 shrink-0" />
-			</button>
-		</AdaptiveDropdown>
-		<LoadingBar v-if="loading" />
-	</div>
+  <DefineSelector>
+    <Dropdown :options="filterOptions">
+      <button
+        class="text-ink-gray-8 hover:bg-surface-gray-2 data-[state=open]:bg-surface-gray-2 -ml-2 flex min-w-0 items-center gap-1 rounded-4 px-2 py-1"
+      >
+        <span class="lucide-list-filter text-ink-gray-6 icon shrink-0" aria-hidden="true" />
+        <span class="truncate">{{ title }}</span>
+        <span class="lucide-chevron-down text-ink-gray-5 icon shrink-0" aria-hidden="true" />
+      </button>
+    </Dropdown>
+  </DefineSelector>
+  <div v-if="isMobile" class="overflow-x-auto px-4 pb-3 pt-1 [scrollbar-width:none]">
+    <slot name="filter" />
+  </div>
 
-	<!-- Desktop -->
-	<div
-		v-else
-		class="relative flex items-center border-b border-l-transparent px-3.5 py-2.5 sm:border-l sm:px-5"
-	>
-		<!-- Select-all checkbox in the mailbox list; All Inboxes has no selection. -->
-		<slot name="lead" />
+  <div v-else class="relative flex items-center border-b px-3.5 py-2.5 sm:px-5">
+    <slot name="lead" />
 
-		<Dropdown v-if="showFilter" :options="filterOptions">
-			<button
-				class="text-ink-gray-8 hover:bg-surface-gray-2 -ml-2 flex min-w-0 items-center gap-1 rounded-4 px-2 py-1"
-			>
-				<span class="truncate">{{ title }}</span>
-				<ChevronDown class="text-ink-gray-5 icon shrink-0" />
-			</button>
-		</Dropdown>
-		<!-- Not every title is the filter's: a selection count and a search result count
-		     both land here, and neither opens a menu. -->
-		<p v-else class="pb-0.5">{{ title }}</p>
+    <div v-if="$slots.filter" ref="area" class="flex min-w-0 flex-1 items-center">
+      <div v-if="chipsFit" ref="chips" class="-my-1 flex w-max shrink-0 items-center py-1">
+        <slot name="filter" />
+      </div>
+      <ReuseSelector v-else />
+    </div>
+    <template v-else>
+      <ReuseSelector v-if="showFilter" />
+      <Tooltip v-else :text="title" :disabled="!titleCut">
+        <p ref="titleText" class="min-w-0 truncate">{{ title }}</p>
+      </Tooltip>
+    </template>
 
-		<div class="-mr-1.5 ml-auto flex items-center space-x-2">
-			<!-- Both hide while rows are selected, where the slot's bulk actions take the
-			     cluster over: refreshing mid-selection would drop the selection, and the
-			     layout switch is noise next to a pending action. -->
-			<template v-if="showActions">
-				<Button
-					variant="ghost"
-					:tooltip="__('Refresh')"
-					:disabled="fetching"
-					@click="emit('refresh')"
-				>
-					<template #icon>
-						<RefreshCw class="icon" />
-					</template>
-				</Button>
-				<SplitViewToggle />
-			</template>
-			<slot name="actions" />
-		</div>
-
-		<!-- Subtle loading bar: a segment sliding across the bottom outline (no layout shift) -->
-		<LoadingBar v-if="loading" />
-	</div>
+    <div class="-mr-1.5 ml-auto flex shrink-0 items-center space-x-2 pl-2">
+      <template v-if="showActions">
+        <Button
+          variant="ghost"
+          :tooltip="__('Refresh')"
+          :aria-label="__('Refresh')"
+          :disabled="fetching"
+          @click="emit('refresh')"
+        >
+          <template #icon>
+            <span class="lucide-refresh-cw icon" aria-hidden="true" />
+          </template>
+        </Button>
+      </template>
+      <Divider v-if="showActions && renders($slots.actions?.())" v-bind="GROUP_LINE" />
+      <slot name="actions" />
+    </div>
+  </div>
 </template>
 
 <script setup lang="ts">
-import { Button, Dropdown } from 'frappe-ui'
-import { ChevronDown, RefreshCw } from 'lucide-vue-next'
+import { createReusableTemplate, useResizeObserver } from '@vueuse/core'
+import { Button, Divider, Dropdown, Tooltip } from 'frappe-ui'
+import { Comment, computed, Fragment, ref, watch, type VNode } from 'vue'
 
 import { useScreenSize } from '@/apps/mail/utils/composables'
-import AdaptiveDropdown from '@/components/AdaptiveDropdown.vue'
-import LoadingBar from '@/apps/mail/components/LoadingBar.vue'
-import SplitViewToggle from '@/apps/mail/components/SplitViewToggle.vue'
-
 import type { FilterOption } from '@/apps/mail/utils/listFilter'
-
-// The row above the list, shared by the mailbox list and the merged All Inboxes list:
-// filter selector on the left, Split View and Refresh on the right. The two lists differ
-// only in what they add — a select-all checkbox and bulk actions — so those arrive
-// through slots rather than as another copy of the row.
+import { GROUP_LINE } from '@/apps/mail/utils/toolbarGroups'
 
 const {
-	title,
-	filterOptions,
-	showFilter = true,
-	showActions = true,
-	fetching = false,
-	loading = false,
+  title,
+  filterOptions,
+  showFilter = true,
+  showActions = true,
+  fetching = false,
 } = defineProps<{
-	/** What the selector reads: usually the filter's name, sometimes a count. */
-	title: string
-	filterOptions: FilterOption[]
-	/** False renders the title as plain text — no menu to open. */
-	showFilter?: boolean
-	/** False hands the right-hand cluster entirely to the `actions` slot. */
-	showActions?: boolean
-	fetching?: boolean
-	loading?: boolean
+  title: string
+  filterOptions: FilterOption[]
+  showFilter?: boolean
+  showActions?: boolean
+  fetching?: boolean
 }>()
 
 const emit = defineEmits<{ refresh: [] }>()
 
+const renders = (nodes: VNode[] = []): boolean =>
+  nodes.some((node) =>
+    node.type === Comment
+      ? false
+      : node.type === Fragment
+        ? // SAFETY: a Fragment's children are always an array of vnodes.
+          renders(node.children as VNode[])
+        : true,
+  )
+
+const [DefineSelector, ReuseSelector] = createReusableTemplate()
+
 const { isMobile } = useScreenSize()
+const area = ref<HTMLElement>()
+const chips = ref<HTMLElement>()
+const areaWidth = ref(0)
+const chipsWidth = ref(0)
+useResizeObserver(area, ([entry]) => (areaWidth.value = entry.contentRect.width))
+useResizeObserver(chips, () => (chipsWidth.value = chips.value?.scrollWidth ?? 0))
+const chipsFit = computed(() => !chipsWidth.value || chipsWidth.value <= areaWidth.value)
+
+const titleText = ref<HTMLElement>()
+const titleCut = ref(false)
+const measureTitle = () => {
+  const el = titleText.value
+  titleCut.value = !!el && el.scrollWidth > el.clientWidth
+}
+useResizeObserver(titleText, measureTitle)
+watch(() => title, measureTitle, { flush: 'post' })
 </script>

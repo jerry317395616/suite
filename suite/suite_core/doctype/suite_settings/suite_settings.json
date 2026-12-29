@@ -10,13 +10,27 @@
   "workspace_logo",
   "contact_section",
   "contact_email",
-  "suite_cloud_section",
-  "suite_cloud_url",
-  "column_break_suite_cloud",
-  "suite_cloud_tenant",
-  "suite_cloud_secret",
+  "signup_section",
+  "allow_signup",
+  "column_break_signup",
+  "signup_domains",
+  "sharing_section",
+  "allow_public_links",
   "setup_section",
-  "is_onboarded"
+  "is_onboarded",
+  "min_builds",
+  "inference_section",
+  "inference_base_url",
+  "inference_model",
+  "column_break_inference",
+  "inference_api_key",
+  "inference_connection_source",
+  "security_section",
+  "mfa_policy",
+  "mfa_grace_days",
+  "column_break_security",
+  "webauthn_rp_id",
+  "webauthn_allowed_origins"
  ],
  "fields": [
   {
@@ -53,34 +67,40 @@
    "description": "Where connected services send notices about this workspace, such as planned downtime or quota warnings."
   },
   {
-   "fieldname": "suite_cloud_section",
+   "fieldname": "signup_section",
    "fieldtype": "Section Break",
-   "label": "Suite Cloud"
+   "label": "Signup"
   },
   {
-   "fieldname": "suite_cloud_url",
-   "fieldtype": "Data",
-   "label": "Suite Cloud URL",
-   "options": "URL",
-   "description": "Suite Cloud that manages this site's mail domains, accounts, groups and lists, e.g. https://cloud.frappemail.com. Frappe Cloud writes it into the site config; set it here to override."
+   "default": "0",
+   "description": "Let visitors create their own account on one of the signup domains.",
+   "fieldname": "allow_signup",
+   "fieldtype": "Check",
+   "label": "Allow Signup"
   },
   {
-   "fieldname": "column_break_suite_cloud",
+   "fieldname": "column_break_signup",
    "fieldtype": "Column Break"
   },
   {
-   "fieldname": "suite_cloud_tenant",
-   "fieldtype": "Data",
-   "label": "Suite Cloud Tenant",
-   "mandatory_depends_on": "eval: doc.suite_cloud_secret",
-   "description": "This site's tenant id at Suite Cloud: the name of its Suite Tenant record."
+   "depends_on": "eval: doc.allow_signup",
+   "description": "One domain per line. With a mail directory, each must be one of this site's mail domains. Without one, visitors sign up with their own email at these domains.",
+   "fieldname": "signup_domains",
+   "fieldtype": "Small Text",
+   "label": "Signup Domains",
+   "mandatory_depends_on": "eval: doc.allow_signup"
   },
   {
-   "fieldname": "suite_cloud_secret",
-   "fieldtype": "Password",
-   "label": "Suite Cloud Secret",
-   "mandatory_depends_on": "eval: doc.suite_cloud_tenant",
-   "description": "This site's secret at Suite Cloud, shown once by a Suite Cloud operator with Rotate Secret."
+   "fieldname": "sharing_section",
+   "fieldtype": "Section Break",
+   "label": "Sharing"
+  },
+  {
+   "default": "1",
+   "description": "Let people share Drive files and folders with public links or make them public on the web.",
+   "fieldname": "allow_public_links",
+   "fieldtype": "Check",
+   "label": "Allow Public Links"
   },
   {
    "fieldname": "setup_section",
@@ -94,11 +114,94 @@
    "label": "Onboarded",
    "read_only": 1,
    "description": "Set once the setup wizard has been completed. While unchecked, the wizard is offered to the first admin who signs in."
+  },
+  {
+   "description": "Per product, the oldest frontend build that may still edit it, e.g. {\"writer\": \"1759300000000\"}",
+   "fieldname": "min_builds",
+   "fieldtype": "JSON",
+   "label": "Minimum Builds"
+  },
+  {
+   "collapsible": 1,
+   "description": "OpenAI-compatible inference endpoint shared by Suite apps. Provided by Suite Cloud when connected, or entered here when self-hosted.",
+   "fieldname": "inference_section",
+   "fieldtype": "Section Break",
+   "label": "Inference"
+  },
+  {
+   "description": "OpenAI-compatible base URL, e.g. https://inference.staging.frappe.cloud/openai/v1.",
+   "fieldname": "inference_base_url",
+   "fieldtype": "Data",
+   "label": "Inference Base URL",
+   "options": "URL",
+   "read_only_depends_on": "eval:doc.inference_connection_source"
+  },
+  {
+   "default": "openai/gpt-6-luna",
+   "description": "Default model identifier used by Suite apps.",
+   "fieldname": "inference_model",
+   "fieldtype": "Data",
+   "label": "Default Model"
+  },
+  {
+   "fieldname": "column_break_inference",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "inference_api_key",
+   "fieldtype": "Password",
+   "label": "API Key",
+   "read_only_depends_on": "eval:doc.inference_connection_source"
+  },
+  {
+   "fieldname": "inference_connection_source",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Inference Connection Source",
+   "read_only": 1
+  },
+  {
+   "fieldname": "security_section",
+   "fieldtype": "Section Break",
+   "label": "Account Security"
+  },
+  {
+   "default": "Optional",
+   "description": "Whether two-factor authentication or a passkey is required for Suite accounts. Set in Suite, under Admin, Security.",
+   "fieldname": "mfa_policy",
+   "fieldtype": "Select",
+   "label": "Two-factor Policy",
+   "options": "Optional\nAdmins only\nEveryone",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "description": "Days before newly covered accounts must enroll. Zero enforces immediately.",
+   "fieldname": "mfa_grace_days",
+   "fieldtype": "Int",
+   "label": "Enrollment Grace Period (Days)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_security",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "WebAuthn relying party ID for passkeys. Defaults to the site hostname.",
+   "fieldname": "webauthn_rp_id",
+   "fieldtype": "Data",
+   "label": "Passkey Relying Party ID"
+  },
+  {
+   "description": "Trusted origins for WebAuthn passkeys, one per line. Defaults to the site origin.",
+   "fieldname": "webauthn_allowed_origins",
+   "fieldtype": "Small Text",
+   "label": "Allowed Passkey Origins"
   }
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-10-15 23:00:00.000000",
+ "modified": "2026-12-14 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Suite Core",
  "name": "Suite Settings",

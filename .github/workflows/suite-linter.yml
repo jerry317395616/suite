@@ -7,11 +7,29 @@ on:
     paths:
       - "suite/**"
       - "frontend/**"
+      - "scripts/**"
+      - "*.js"
+      - "*.ts"
+      - "tsconfig*.json"
       - "e2e/**"
+      - "**/*.js"
+      - "**/*.jsx"
+      - "**/*.mjs"
+      - "**/*.cjs"
+      - "**/*.ts"
+      - "**/*.tsx"
+      - "**/*.mts"
+      - "**/*.cts"
+      - "**/*.py"
+      - "**/*.vue"
+      - "**/*.html"
+      - "**/*.css"
       - "package.json"
-      - "yarn.lock"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
       - "knip.json"
       - "pyproject.toml"
+      - ".coveragerc"
       - ".github/scripts/**"
       - ".github/workflows/suite-linter.yml"
   workflow_dispatch:
@@ -65,8 +83,8 @@ jobs:
             ${{ runner.os }}-pip-
             ${{ runner.os }}-
 
-      - name: Install Ruff
-        run: pip install ruff==0.12.3
+      - name: Install Python check tools
+        run: pip install ruff==0.12.3 "coverage~=7.14.1"
 
       - name: Test CI scripts
         run: python -m unittest discover .github/scripts -p 'test_*.py'
@@ -74,17 +92,16 @@ jobs:
       - name: Check formatting
         run: ruff format --check .
 
-      # Existing lint findings make this evidence-only until the baseline is clean.
-      - name: Check lint baseline
-        continue-on-error: true
-        run: |
-          ruff check .
+      - name: Lint
+        run: ruff check .
 
       - name: Install and run pip-audit
         if: ${{ !cancelled() }}
         run: |
           pip install pip-audit
-          pip-audit --desc on .
+          # Pillow ImageMath crash, fixed in 13.1.0 (due 2027-01-02). Nothing here uses ImageMath.
+          # Remove the ignore once 13.1.0 is on PyPI.
+          pip-audit --desc on --ignore-vuln GHSA-rr9w-vmjp-9cg9 .
 
   javascript-health:
     name: JavaScript Health Baseline
@@ -94,47 +111,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - uses: pnpm/action-setup@v6
+
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: yarn
-          cache-dependency-path: yarn.lock
+          cache: pnpm
 
       - name: Install dependencies
-        run: yarn install --frozen-lockfile
+        run: pnpm install --frozen-lockfile
+
+      - name: Test comment lint
+        run: node --test .github/scripts/comment-policy.test.mjs
+
+      - name: Reject ordinary code comments
+        run: pnpm check:comments
+
+      # Existing findings make this evidence-only until the baseline is clean.
+      - name: Report frontend dead code and unused exports
+        continue-on-error: true
+        run: pnpm knip:root
 
       # Existing findings make these evidence-only until their baselines are clean.
-      - name: Check frontend dead code
-        continue-on-error: true
-        run: yarn knip:frontend
-
       - name: Check E2E dead code
         continue-on-error: true
-        run: yarn knip:e2e
-
-      - name: Check SFU dead code
-        continue-on-error: true
-        run: yarn knip:sfu-server
+        run: pnpm knip:e2e
 
       - name: Check Sheets collaboration dead code
         continue-on-error: true
-        run: yarn knip:sheets-collab
+        run: pnpm knip:sheets-collab
 
       - name: Audit production dependencies
         continue-on-error: true
         run: |
           mkdir -p test-results
-          status=0
-          yarn audit --groups dependencies --level high 2>&1 | tee test-results/yarn-audit.txt || status=1
-          yarn --cwd suite/meet/sfu-server audit --groups dependencies --level high 2>&1 | tee -a test-results/yarn-audit.txt || status=1
-          yarn --cwd suite/meet/recorder-server audit --groups dependencies --level high 2>&1 | tee -a test-results/yarn-audit.txt || status=1
-          exit "$status"
+          pnpm audit --prod --audit-level high 2>&1 | tee test-results/dependency-audit.txt
 
       - name: Upload dependency audit
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: suite-javascript-health
-          path: test-results/yarn-audit.txt
+          path: test-results/dependency-audit.txt
           if-no-files-found: warn
           retention-days: 30
